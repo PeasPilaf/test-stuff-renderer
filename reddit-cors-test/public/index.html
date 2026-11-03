@@ -1,0 +1,33 @@
+<!doctype html><meta charset=utf-8><title>reddit cors probe</title>
+<h1>Reddit CORS probe</h1><p>Driven by run.js. Results in window.probe.</p>
+<script>
+// probe(url, opts): real browser cross-origin fetch from THIS origin. Reads only the first bytes, then aborts.
+window.probe = async (url, opts = {}) => {
+  const out = { url, opts: { ...opts, headers: opts.headers } };
+  const ac = new AbortController();
+  try {
+    const r = await fetch(url, { mode: 'cors', credentials: 'omit', signal: ac.signal, ...opts });
+    out.cors = 'ALLOWED'; out.status = r.status;
+    out.ctype = r.headers.get('content-type');
+    out.len = r.headers.get('content-length');
+    const rd = r.body.getReader(); const { value } = await rd.read(); ac.abort();
+    out.firstBytes = value ? value.length : 0;
+    out.head = value ? new TextDecoder().decode(value.slice(0, 120)).replace(/\s+/g, ' ') : '';
+  } catch (e) {
+    if (out.cors === 'ALLOWED') { out.note = 'aborted after first chunk'; return out; }
+    out.cors = 'BLOCKED/FAILED'; out.err = String(e);
+    // distinguish "server unreachable/blocked" from "reachable but no CORS header"
+    try { const r2 = await fetch(url, { mode: 'no-cors', credentials: 'omit', signal: AbortSignal.timeout(8000) });
+      out.reachable_noCors = r2.type; } catch (e2) { out.reachable_noCors = 'no: ' + e2; }
+  }
+  return out;
+};
+window.imgProbe = (url) => new Promise(res => { // can the page READ pixels? (needs crossorigin=anonymous + CORS)
+  const i = new Image(); i.crossOrigin = 'anonymous';
+  i.onload = () => { try { const c = document.createElement('canvas'); c.width = c.height = 4;
+      const x = c.getContext('2d'); x.drawImage(i, 0, 0); x.getImageData(0, 0, 1, 1); res('img+canvas readable'); }
+    catch (e) { res('img loads but canvas tainted'); } };
+  i.onerror = () => res('img crossorigin load FAILED (no CORS or blocked)');
+  i.src = url; setTimeout(() => res('timeout'), 10000);
+});
+</script>

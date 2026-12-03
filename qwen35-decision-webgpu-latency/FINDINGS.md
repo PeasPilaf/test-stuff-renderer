@@ -90,3 +90,30 @@ formulation, or a chunked one, in `onnx_gated_delta_rule`).
 3. **Warm up once after load**: the first WebGPU run compiles shaders.
 4. Order-swap runs **two sequential forward passes** for binary decisions, which doubles
    latency. Batch them if you need it.
+
+## Update: the ONNX repo's new "loop-free" export (commit 3709533, 22:52 UTC) is numerically wrong
+
+The repo now ships a graph with no `Loop`, built with the nilpotent doubling identity
+`(I - L)^-1 = prod_k (I + L^(2^k))`. The weights (`model_q4.onnx.data`) are unchanged
+(same sha256). It is 2.3–3× faster on CPU, but in fp32 the powers `L^(2^k)` blow up when
+keys are correlated, which real text produces. Compared against the original Loop model
+on native ORT CPU:
+
+| tokens | Loop model probs | new HF export probs | `model_q4_parallel.onnx` (this folder) |
+|---:|---|---|---|
+| 62  | [0.9883, 0.0117] | [0.9813, 0.0187] | [0.9887, 0.0113] |
+| 80  | [0.9031, 0.0969] | **[0.7709, 0.2291]** | [0.9055, 0.0945] |
+| 93  | [0.8615, 0.0685, 0.0351, 0.0349] | [0.8286, 0.0970, 0.0384, 0.0359] | [0.8606, 0.0694, 0.0346, 0.0353] |
+| 230 | [0.3066, 0.4934, 0.1470, 0.0529] | **NaN** | [0.3038, 0.4880, 0.1543, 0.0539] |
+| 366 | [0.9741, 0.0259] | **NaN** | [0.9717, 0.0283] |
+
+It breaks inside its own documented 256-token limit, and the repo's updated README
+parity table shows the regression too (flappy max diff vs fp32 went from 0.014 to 0.118).
+
+**Fix:** `model_q4_parallel.onnx` in this folder is the original graph with the Loops
+replaced by the stable block-inversion solve (same weights file, prompts up to 2048
+tokens). Upload it as `onnx/model_q4.onnx` next to the existing `model_q4.onnx.data`.
+Or regenerate it with `patch_gdn_loops.py` from the previous revision's graph
+(`052a980dd4be`):
+
+    huggingface-cli download KartikMudgal/IF-Qwen35-0.8B-DecisionModel-ONNX onnx/model_q4.onnx --revision 052a980dd4be

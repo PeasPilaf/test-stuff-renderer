@@ -1,0 +1,92 @@
+# Why IF-Qwen35-0.8B-DecisionModel takes ~5 s per decision in the browser
+
+Space: `KartikMudgal/IF-Qwen35-0.8B-DecisionModel-Playground`
+Model: `KartikMudgal/IF-Qwen35-0.8B-DecisionModel-ONNX` (`onnx/model_q4.onnx`)
+
+## Root cause: the Gated DeltaNet layers were exported as a per-token `Loop`
+
+Qwen3.5 is a hybrid model. 18 of its 24 layers are Gated DeltaNet (linear attention).
+`export_onnx_q4.py` replaces their kernel with a `@torch.jit.script` Python
+`for i in range(T)` loop, so the ONNX graph has **18 `Loop` ops**. Each one runs
+T iterations of a 121-node body (Slice/Gather/Unsqueeze/Mul/ReduceSum/SequenceInsert),
+followed by `ConcatFromSequence`.
+
+* For a 93-token prompt that is about 18 × 93 × 60 ≈ **100k tiny kernel launches** per
+  decision. Each iteration also re-slices the **whole** q/k/v tensors, so cost grows
+  faster than linearly with prompt length.
+* ORT Web's WebGPU EP has no `Loop`/sequence kernels. Those layers fall back to CPU
+  (WASM), with GPU→CPU→GPU copies around every DeltaNet layer. The 4-bit `MatMulNBits`
+  run on the GPU, but most of the time goes to the CPU loop.
+* The Space sends `Cross-Origin-Opener-Policy` but no `Cross-Origin-Embedder-Policy`.
+  The page is therefore not `crossOriginIsolated`, and ORT WASM runs **single-threaded**
+  (fallback ops included).
+
+### Measurements
+
+Native ORT CPU (4 threads), profiled. The Loop and the ops inside it are about 85% of
+kernel time; `MatMulNBits` (the real compute) is under 10%.
+
+| prompt tokens | original (Loop) | patched (no Loop) | speedup | max Δ prob |
+|---:|---:|---:|---:|---:|
+| 62  | 597 ms  | 296 ms  | 2.0× | 0.0004 |
+| 93  | 914 ms  | 354 ms  | 2.6× | 0.0009 |
+| 230 | 4039 ms | 808 ms  | 5.0× | 0.0067 |
+| 366 | 7954 ms | 1505 ms | 5.3× | 0.0024 |
+
+ORT Web 1.21.0, WASM, headless Chromium, COOP only (same headers as the Space):
+
+| prompt tokens | original | patched |
+|---:|---:|---:|
+| 93  | ~6.0 s  | ~4.6–5.0 s |
+| 230 | ~14.2 s | ~10.5 s |
+
+On single-threaded WASM the remaining time is the backbone matmuls themselves (see below).
+WebGPU could not be timed here: the container has no GPU, and the software-emulated
+(SwiftShader) run did not finish within 15 min. On a real GPU the `MatMulNBits` prefill
+should take tens of milliseconds, so removing the CPU-fallback Loop is where most of the
+WebGPU gain is expected. **Measure this on real hardware.**
+
+## Why "BitNet does 15–20 tok/s on CPU" isn't the right comparison
+
+Those tok/s are *decode* speed: one token per step. A decision here is a single forward
+pass over the **whole prompt** (60–400 tokens) and reads logits from the last position.
+At 20 tok/s, a 93-token prompt would take ~4.6 s. Decision latency scales with prompt
+length. The fix is to make prefill fast: GPU, multi-threaded WASM, shorter prompts.
+
+## Fix
+
+`patch_gdn_loops.py` rewrites each `Loop` as an exact, loop-free matmul formulation of
+the gated delta rule (WY form, triangular solve by recursive block inversion). It reuses
+the existing `model_q4.onnx.data` weights unchanged.
+
+* Layer-0 DeltaNet output matches the original to 1.6e-7 (8e-7 relative). The small
+  final-logit differences come from int8 activation rounding in `MatMulNBits`
+  (accuracy_level=4) compounding over 24 layers. They are smaller than the model's own
+  4-bit vs fp32 error (up to 0.014).
+* A cumulative-power (doubling) version was tried first and is numerically **unstable** in
+  fp32 with correlated keys (NaN at 230+ tokens). The block-inversion version is stable
+  (fp32 error ~1e-6 at 700 tokens in NumPy tests).
+* Supports prompts up to 2048 tokens (`LEVELS`/`LEAF_STEPS` constants). The triangular
+  solve is O(T³) per head, which is negligible next to the backbone below ~1–2k tokens.
+
+```bash
+pip install onnx
+python patch_gdn_loops.py model_q4.onnx model_q4_parallel.onnx   # keep model_q4.onnx.data alongside
+```
+Then upload `model_q4_parallel.onnx` (~1.2 MB graph) to the ONNX repo and point the
+Space's `index.html` at it (still loading `model_q4.onnx.data`).
+
+Better long-term: fix `export_onnx_q4.py` so it never emits the scripted loop (use this
+formulation, or a chunked one, in `onnx_gated_delta_rule`).
+
+## Other recommended changes to the Space (not verified)
+
+1. **Enable WASM threads**: add `custom_headers` to the Space README
+   (`cross-origin-embedder-policy: credentialless` or `require-corp`, plus
+   `cross-origin-opener-policy: same-origin`). Check that the CDN scripts, fonts and
+   huggingface.co downloads still load.
+2. **Upgrade onnxruntime-web**: the Space pins 1.21.0; latest stable is 1.31.1, which
+   uses the newer native WebGPU EP with faster `MatMulNBits` kernels.
+3. **Warm up once after load**: the first WebGPU run compiles shaders.
+4. Order-swap runs **two sequential forward passes** for binary decisions, which doubles
+   latency. Batch them if you need it.

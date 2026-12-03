@@ -117,3 +117,18 @@ Or regenerate it with `patch_gdn_loops.py` from the previous revision's graph
 (`052a980dd4be`):
 
     huggingface-cli download KartikMudgal/IF-Qwen35-0.8B-DecisionModel-ONNX onnx/model_q4.onnx --revision 052a980dd4be
+
+## Native option: ORT contrib op `com.microsoft::LinearAttention` (no Loop, no length limit)
+
+onnx-community's `Qwen3.5-0.8B-Text-ONNX` exports each Gated DeltaNet layer as
+`LinearAttention(q, k, v, past_state, decay, beta; update_rule="gated_delta", chunk_size=64)`
+plus `CausalConvWithState`. There is no Loop, and the recurrent state is an input/output.
+
+Verified (`linear_attention_op_test.py`, 93 tokens, 16 heads × 128, correlated keys):
+* Python ORT 1.32 CPU: matches the exact per-token recurrence to 2.4e-8.
+* onnxruntime-web **1.31.1**, WebGPU EP (Chromium, SwiftShader): "All nodes placed on
+  [WebGpuExecutionProvider]", max error 3.6e-8. onnxruntime-web 1.21.0 (what the Space
+  uses) does not contain the op.
+* Conventions: q/k/v are `[B, T, H*D]`, state is `[B, H, Dk, Dv]`, decay and beta are
+  `[B, T, H]`, and decay is in **log space**. The op applies the 1/sqrt(Dk) query scale
+  itself, so pass q *before* the export's `/ sqrt(Dk)`, or multiply by sqrt(Dk).

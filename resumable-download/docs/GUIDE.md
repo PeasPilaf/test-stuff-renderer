@@ -332,7 +332,11 @@ with a private session:
 |---|---|---|---|
 | Storage used | OPFS | OPFS | OPFS; IndexedDB in private sessions |
 | Adversarial suite (69 scenarios) | 69/69 | 68 pass, 1 skipped* | 67 pass, 1 skipped, 2 GB stops with `QUOTA`* |
+| Fuzzer, final batches on fresh seeds | 210/210 | 80/80 | 100/100 |
+| Option checks | 14/14 | | |
 | Compressed response to a Range request | fails the request (handled) | decoded | decoded |
+| `navigator.onLine` in workers (Playwright offline emulation) | accurate | stays `true` (the page forwards it) | accurate |
+| Locked OPFS file error | `NoModificationAllowedError` | `NoModificationAllowedError` | `InvalidStateError` |
 
 \* see [Testing](#13-testing). Not tested: Safari itself (its 7-day deletion and quota prompts),
 mobile browsers, Electron and WKWebView apps.

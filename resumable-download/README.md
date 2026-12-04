@@ -90,11 +90,10 @@ git log):
 | | Chromium | Firefox | WebKit |
 |---|---|---|---|
 | Adversarial harness (69) | 69/69 | 68 pass, 1 skipped* | 67 pass, 1 skipped*, 2 GB stops with `QUOTA`** |
-| Engine checks (normal + private) | pass | pass | pass |
+| Engine checks (normal + private session) | pass | pass | pass |
 | Option checks | 14/14 | | |
-| Fuzzer, previous batch on fresh seeds | 149/150 | 80/80 | 78/80 |
+| Fuzzer, final batches on fresh seeds | 210/210 | 80/80 | 100/100 |
 
-The three fuzzer failures in that batch are fixed (seeds 40105, 60028, 60039 now pass).
 \* The skipped scenario fakes a small quota through a Chromium-only DevTools call.
 \*\* This WebKit build allows 1 GiB per site, and the library correctly refuses before downloading;
 desktop Safari allows far more. Not tested: Safari itself, mobile browsers, WKWebView apps.

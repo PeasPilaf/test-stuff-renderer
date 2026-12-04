@@ -23,19 +23,89 @@ a page served over `http://localhost` or `https://` (a secure context).
 ## createDownloadManager(options?)
 
 ```js
-const dm = createDownloadManager({
-  connections: 4,          // max parallel HTTP requests across all jobs of this manager
-  chunkSize: 8 * 1024 * 1024, // bytes per range request
-  maxRetries: 8,           // consecutive failed attempts with no progress before a job errors
-  stallTimeout: 30000,     // ms without receiving any bytes before a request is aborted and retried
-  storage: 'auto',         // 'auto' | 'opfs' | 'idb'
-  requestPersistence: true,// call navigator.storage.persist() before the first download
-  workerUrl: undefined,    // URL of dist/worker.js; default builds the worker from a blob: URL
-  namespace: 'default',    // separates the stored data of independent managers on one origin
-});
+const dm = createDownloadManager({ connections: 4, whenNotResumable: 'error' /* , ... */ });
 ```
 
-All options are optional.
+All options are optional. Every default below is only a default: the library makes no decision
+that a consumer cannot change. Invalid values, and unknown option names in `spec.options`, throw a
+`TypeError` synchronously.
+
+### Manager-only options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `connections` | `4` | Max parallel HTTP requests across all jobs of this manager |
+| `maxConnectionsPerJob` | `connections` | Max parallel requests one job may use |
+| `chunkSize` | `8388608` | Bytes per chunk / range request (a job's chunk size is fixed once it has stored data) |
+| `storage` | `'auto'` | `'opfs'`, `'idb'`, or `'auto'` (OPFS when usable, else IndexedDB) |
+| `requestPersistence` | `true` | Call `navigator.storage.persist()` before the first download |
+| `scheduling` | `'fair'` | A freed connection goes to the waiting job holding the fewest (`'fair'`) or to the longest waiting (`'fifo'`) |
+| `crossTabLock` | `true` | Web Lock so only one tab downloads a given `id` (guarantee 5) |
+| `workerUrl` | built from a `blob:` URL | URL of `dist/worker.js`, for pages whose CSP forbids `blob:` workers |
+| `namespace` | `'default'` | Separates the stored data of independent managers on one origin |
+
+### Policy options (manager-wide, and per job through `spec.options`)
+
+Retries
+
+| Option | Default | Meaning |
+|---|---|---|
+| `maxRetries` | `8` | Consecutive failed attempts with no progress before the job errors |
+| `stallTimeout` | `30000` | Ms without receiving any bytes (headers included) before a request is aborted and retried |
+| `retryStatuses` | `['5xx', 408, 425, 429]` | Error statuses retried up to `maxRetries` (numbers, `'4xx'`, `'5xx'`) |
+| `otherStatusAttempts` | `3` | Attempts for any other error status (404, 403, ...) before the job errors; `1` = fail at once |
+| `backoffInitial`, `backoffMax`, `backoffMultiplier`, `backoffJitter` | `250`, `15000`, `2`, `0.5` | Wait before attempt n: `min(max, initial * multiplier^(n-1))`, spread by ± jitter/2 |
+| `respectRetryAfter` | `true` | Wait as long as a `Retry-After` header asks |
+| `maxRetryAfter` | `60000` | Longest `Retry-After` wait honoured, ms |
+| `waitForOnline` | `true` | Send no requests while `navigator.onLine` is false |
+
+Servers and byte ranges
+
+| Option | Default | Meaning |
+|---|---|---|
+| `whenNotResumable` | `'download-whole'` | When byte ranges cannot be used (ranges ignored, compressed responses, unusable `Content-Range`): `'download-whole'` downloads the file in one request, and an interruption restarts it from 0; `'error'` fails the job with `NOT_RESUMABLE` |
+| `plainRequestAfter` | `2` | Range requests failing before any response, in a row, before one request without `Range` is tried. Chromium fails every compressed response to a `Range` request this way. `0` = never |
+| `maxBadRangeResponses` | `4` | Wrong answers to range requests in a row before ranges count as unusable |
+| `opaqueEncodings` | `[]` | `Content-Encoding` values the browser does not decode and that should be treated as plain bytes, so ranges over them stay usable. Any other encoding makes ranges unusable |
+| `allowHiddenContentRange` | `true` | Accept a 206 whose `Content-Range` is unreadable (CORS without `Access-Control-Expose-Headers`) when `spec.size` is given |
+
+Detecting a changed file
+
+| Option | Default | Meaning |
+|---|---|---|
+| `compareETag` | `true` | A different ETag means the file changed |
+| `compareLastModified` | `true` | A different `Last-Modified` means the file changed (only consulted when there are no ETags) |
+| `sendIfRange` | `true` | Send `If-Range` with a strong ETag |
+| `maxFileChanges` | `3` | Restarts after a detected change before the job errors with `FILE_CHANGED`; `0` = error at once |
+
+Turning change detection off weakens guarantee 3 unless `sha256` or `chunks` is given.
+
+Integrity
+
+| Option | Default | Meaning |
+|---|---|---|
+| `maxIntegrityRestarts` | `1` | Full re-downloads after a whole-file `sha256` mismatch before `INTEGRITY` |
+| `maxChunkRepairs` | `2` | Re-downloads of one chunk that fails its `chunks` hash before `INTEGRITY` |
+
+Adapting to the network
+
+| Option | Default | Meaning |
+|---|---|---|
+| `adaptiveRequestSize` | `true` | Ask for fewer bytes per request when transfers keep getting cut; grow back on success |
+| `minRequestSize` | `131072` | Smallest request size, bytes |
+| `requestSizeShrink` | `4` | Divide the request size by this after a cut transfer |
+| `requestSizeGrowAfter` | `3` | Full-size successes in a row before the request size doubles again |
+| `adaptiveConnections` | `true` | Halve the job's connections after a failure; add one back after 2 successes |
+
+Storage, events, HTTP
+
+| Option | Default | Meaning |
+|---|---|---|
+| `checkpointInterval` | `250` | Ms between durable progress checkpoints (less is re-downloaded after a crash) |
+| `checkQuota` | `true` | Check `navigator.storage.estimate()` first and fail early with `QUOTA` |
+| `preallocate` | `true` | Reserve the full file size in OPFS up front |
+| `progressInterval` | `100` | Minimum ms between progress events |
+| `fetchOptions` | `{ cache: 'no-store', credentials: 'same-origin', redirect: 'follow' }` | Passed to `fetch()`; also `referrerPolicy`, `mode`, `priority`. Merged with the default |
 
 ### Manager methods
 
@@ -58,12 +128,16 @@ dm.add({
   chunks: { size: 8388608, sha256: ['…', '…'] }, // optional per-chunk SHA-256 list for chunks of `size` bytes (last may be shorter)
   headers: { Authorization: 'Bearer …' },         // optional extra request headers
   fileName: 'model.bin', // optional; default from Content-Disposition or the URL
+  options: { whenNotResumable: 'error', maxConnections: 2 }, // optional; any policy option, plus chunkSize and maxConnections
 });
 ```
 
 Calling `dm.add` again with an existing `id` and a different `url` keeps the stored progress and
 uses the new URL from then on (for example, a refreshed signed URL), as long as the file on the
-server is still the same file.
+server is still the same file. New `headers` and `options` also apply from the next `start()`.
+Adding a `size`, `sha256` or `chunks` that was not given before keeps the stored data. Only a value
+that contradicts one given earlier (a different size or hash) is treated as a different file: the
+stored data for that `id` is discarded.
 
 ## DownloadJob
 
@@ -103,6 +177,7 @@ downloading the same `id`.
 
 | Code | Meaning |
 |---|---|
+| `NOT_RESUMABLE` | Byte ranges cannot be used and `whenNotResumable` is `'error'` |
 | `HTTP_ERROR` | Server kept answering with an error status (for example 404, 403, 500) |
 | `NETWORK` | Requests kept failing with no progress after `maxRetries` attempts |
 | `INTEGRITY` | Data did not match `sha256` / `chunks` even after re-downloading |
@@ -124,6 +199,7 @@ downloading the same `id`.
 3. **Server changes.** If the file on the server changes during a download, the library notices
    (by ETag/Last-Modified/size) and does not mix old and new bytes.
 4. **Servers without ranges.** If the server ignores or does not support byte ranges, the
-   download still completes, but an interruption restarts it from the beginning.
+   download still completes (with the default `whenNotResumable: 'download-whole'`), but an
+   interruption restarts it from the beginning.
 5. **One writer per id.** If two tabs of the same origin download the same `id`, only one
    downloads; the other waits in `queued` and then sees the result.

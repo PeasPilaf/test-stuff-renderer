@@ -1,7 +1,7 @@
 // One download job, running inside the worker.
 import { createSHA256 } from 'hash-wasm';
 import type { DownloadSpec, ErrorCode, JobState, JobStatus, ResolvedOptions } from '../types';
-import { DownloadError } from '../types';
+import { DownloadError, jobPolicy } from '../types';
 import { deleteMeta, getMeta, metaKey, putMeta, type Meta } from './db';
 import {
   BadRangeError,
@@ -21,6 +21,7 @@ import {
   parseContentRange,
   pump,
   retryAfterMs,
+  statusMatches,
 } from './http';
 import { IdbStore, OpfsStore, opfsSupported, type DataStore } from './store';
 import { FairPool, childController, errMessage, sha256Hex, sleep } from './util';
@@ -42,10 +43,11 @@ class RepairNeeded extends Error {}
 class IntegrityRestart extends Error {}
 
 const ACTIVE: JobStatus[] = ['queued', 'downloading', 'verifying'];
-const CHECKPOINT_MS = 250;
 
 export class JobRunner {
   state: JobState;
+  /** The manager's options with this job's spec.options applied. */
+  private p: ReturnType<typeof jobPolicy>;
   private store: DataStore | null = null;
   private running: Promise<void> | null = null;
   private ac: AbortController | null = null;
@@ -77,7 +79,8 @@ export class JobRunner {
     private engine: Engine,
     public meta: Meta,
   ) {
-    this.allowedConns = engine.options.connections;
+    this.p = jobPolicy(engine.options, meta.spec.options);
+    this.allowedConns = this.p.maxConnections;
     this.reqSize = meta.chunkSize;
     this.state = this.snapshot(meta.status);
   }
@@ -124,7 +127,7 @@ export class JobRunner {
       etagUnreliable: false,
       contentType: null,
       fileName: spec.fileName ?? null,
-      chunkSize: spec.chunks?.size ?? chunkSize,
+      chunkSize: spec.chunks?.size ?? spec.options?.chunkSize ?? chunkSize,
       filled: [],
       verified: [],
       received: 0,
@@ -154,9 +157,10 @@ export class JobRunner {
       this.setStatus('idle');
       return;
     }
-    if (spec.url !== this.meta.url || spec.headers !== undefined) {
+    this.meta.spec = pickSpec(spec);
+    this.p = jobPolicy(this.engine.options, this.meta.spec.options);
+    if (spec.url !== this.meta.url || spec.headers !== undefined || spec.options !== undefined) {
       this.meta.url = spec.url;
-      this.meta.spec = pickSpec(spec);
       if (!this.running) await putMeta(this.meta);
       this.state = { ...this.state, url: spec.url };
       this.emitNow();
@@ -279,7 +283,7 @@ export class JobRunner {
 
   private async withLock(signal: AbortSignal, fn: () => Promise<void>) {
     const locks = (navigator as any).locks as LockManager | undefined;
-    if (!locks) return fn();
+    if (!locks || !this.engine.options.crossTabLock) return fn();
     const name = `resumable-download:${this.meta.key}`;
     const got = await locks.request(name, { ifAvailable: true }, async (lock) => {
       if (!lock) return false;
@@ -310,6 +314,7 @@ export class JobRunner {
       if (m.status !== 'done') m.status = 'downloading';
       this.meta = m;
     }
+    this.p = jobPolicy(this.engine.options, this.meta.spec.options);
     this.meta.error = null;
     this.state = this.snapshot(this.state.status);
   }
@@ -328,12 +333,13 @@ export class JobRunner {
         if (signal.aborted) throw signal.reason;
         if (e instanceof RepairNeeded) continue;
         if (e instanceof FileChangedError || e instanceof IntegrityRestart) {
-          if (e instanceof FileChangedError && ++this.meta.resets > 3)
+          if (e instanceof FileChangedError && ++this.meta.resets > this.p.maxFileChanges)
             throw new DownloadError('FILE_CHANGED', 'the file kept changing on the server during the download');
           await this.resetAll();
           continue;
         }
         if (e instanceof RangeUnusableError) {
+          this.notResumable(e.message);
           await this.resetAll();
           this.meta.resumable = false;
           continue;
@@ -350,15 +356,15 @@ export class JobRunner {
     signal: AbortSignal,
   ): Promise<{ res: Response; req: Req; ifRange: string | null }> {
     await this.waitOnline(signal);
-    const req = new Req(signal, this.engine.options.stallTimeout);
+    const req = new Req(signal, this.p.stallTimeout);
     const headers = new Headers(this.meta.spec.headers ?? {});
     let ifRange: string | null = null;
     if (range) {
       headers.set('Range', `bytes=${range[0]}-${range[1]}`);
-      if (isStrongEtag(this.meta.etag)) headers.set('If-Range', (ifRange = this.meta.etag));
+      if (this.p.sendIfRange && this.p.compareETag && isStrongEtag(this.meta.etag)) headers.set('If-Range', (ifRange = this.meta.etag));
     }
     try {
-      const res = await fetch(this.meta.url, { headers, signal: req.signal, cache: 'no-store', redirect: 'follow' });
+      const res = await fetch(this.meta.url, { ...this.p.fetchOptions, headers, signal: req.signal } as RequestInit);
       req.touch();
       return { res, req, ifRange };
     } catch (e) {
@@ -368,7 +374,7 @@ export class JobRunner {
   }
 
   private async waitOnline(signal: AbortSignal) {
-    if (navigator.onLine !== false) return;
+    if (!this.p.waitForOnline || navigator.onLine !== false) return;
     await new Promise<void>((resolve, reject) => {
       const on = () => {
         self.removeEventListener('online', on);
@@ -402,11 +408,11 @@ export class JobRunner {
     const m = this.meta;
     const et = res.headers.get('etag');
     const lm = res.headers.get('last-modified');
-    if (m.etag && et) {
+    if (this.p.compareETag && m.etag && et) {
       if (etagCore(m.etag) !== etagCore(et)) throw new FileChangedError(`ETag ${m.etag} -> ${et}`);
       return;
     }
-    if (m.lastModified && lm && lm !== m.lastModified) throw new FileChangedError(`Last-Modified ${m.lastModified} -> ${lm}`);
+    if (this.p.compareLastModified && m.lastModified && lm && lm !== m.lastModified) throw new FileChangedError(`Last-Modified ${m.lastModified} -> ${lm}`);
   }
 
   // ---------------------------------------------------------------- probe
@@ -425,7 +431,7 @@ export class JobRunner {
         const want = m.spec.size != null ? Math.min(this.reqSize, Math.max(1, m.spec.size)) : this.reqSize;
         // Range requests that keep failing before any response arrives can be a server that
         // compresses on the fly (Chromium rejects an encoded 206 outright). Try a plain request.
-        const plain = this.probeNetFails >= 2;
+        const plain = this.p.plainRequestAfter > 0 && this.probeNetFails >= this.p.plainRequestAfter;
         let opened: { res: Response; req: Req };
         try {
           opened = await this.open(plain ? null : [0, want - 1], signal);
@@ -437,6 +443,7 @@ export class JobRunner {
         const { res, req } = opened;
         if (plain && res.ok && res.status !== 206) {
           this.assertStatus(res);
+          this.notResumable('byte-range requests fail but a request without Range works', res, req);
           m.fileName = m.spec.fileName ?? fileNameFrom(res, m.url);
           m.contentType = res.headers.get('content-type');
           this.learnValidators(res);
@@ -465,7 +472,12 @@ export class JobRunner {
         m.contentType = res.headers.get('content-type');
         this.learnValidators(res);
 
-        if (res.status === 200 || isEncoded(res) || /multipart\/byteranges/i.test(res.headers.get('content-type') ?? '')) {
+        if (res.status === 200 || this.encoded(res) || /multipart\/byteranges/i.test(res.headers.get('content-type') ?? '')) {
+          this.notResumable(
+            res.status === 200 ? 'the server ignores byte ranges' : this.encoded(res) ? `the response is ${res.headers.get('content-encoding')}-encoded` : 'multipart range response',
+            res,
+            req,
+          );
           m.resumable = false;
           if (res.status === 200) {
             this.successesSinceCut++;
@@ -482,7 +494,7 @@ export class JobRunner {
         const cr = parseContentRange(res.headers.get('content-range'));
         let total: number;
         if (cr && cr.start === 0 && cr.total !== null) total = cr.total;
-        else if (!cr && m.spec.size != null) {
+        else if (!cr && m.spec.size != null && this.p.allowHiddenContentRange) {
           // Content-Range unreadable (cross-origin without Access-Control-Expose-Headers).
           total = m.spec.size;
           m.rangeHeaderHidden = true;
@@ -490,6 +502,7 @@ export class JobRunner {
           discard(res);
           req.dispose();
           if (cr && cr.start !== 0) throw new BadRangeError(`asked for 0-, got ${cr.start}-`);
+          this.notResumable('the file size is not readable from Content-Range');
           m.resumable = false; // no usable total: download the whole file
           return null;
         }
@@ -532,7 +545,7 @@ export class JobRunner {
 
   private async ensureSpace(total: number) {
     const store = this.store!;
-    if (navigator.storage?.estimate) {
+    if (this.p.checkQuota && navigator.storage?.estimate) {
       try {
         const est = await navigator.storage.estimate();
         const have = this.bytesDurable();
@@ -544,10 +557,22 @@ export class JobRunner {
       }
     }
     try {
-      if (store.kind === 'opfs') await store.setSize(total);
+      if (store.kind === 'opfs' && this.p.preallocate) await store.setSize(total);
     } catch (e) {
       throw storageError(e);
     }
+  }
+
+  /** Byte ranges cannot be used. Continue with a whole-file download, or fail, as configured. */
+  private notResumable(why: string, res?: Response, req?: Req) {
+    if (this.p.whenNotResumable !== 'error') return;
+    if (res) discard(res);
+    req?.dispose();
+    throw new DownloadError('NOT_RESUMABLE', `cannot resume: ${why}`);
+  }
+
+  private encoded(res: Response): boolean {
+    return isEncoded(res, this.p.opaqueEncodings);
   }
 
   // ---------------------------------------------------------------- range mode
@@ -607,7 +632,7 @@ export class JobRunner {
         }
       }
     };
-    const workers = Array.from({ length: this.engine.options.connections }, (_, k) => worker(k));
+    const workers = Array.from({ length: this.p.maxConnections }, (_, k) => worker(k));
     try {
       await Promise.all(workers);
     } catch (e) {
@@ -640,7 +665,7 @@ export class JobRunner {
         throw new HttpStatusError(416, null);
       }
       this.assertStatus(res);
-      if (isEncoded(res)) {
+      if (this.encoded(res)) {
         discard(res);
         throw new RangeUnusableError(`range response is ${res.headers.get('content-encoding')}-encoded`);
       }
@@ -683,7 +708,7 @@ export class JobRunner {
 
   private rangeProblem(why: string): Error {
     // A server that keeps answering ranges wrongly cannot be resumed against.
-    if (++this.rangeTrouble >= 4) return new RangeUnusableError(why);
+    if (++this.rangeTrouble >= Math.max(1, this.p.maxBadRangeResponses)) return new RangeUnusableError(why);
     return new BadRangeError(why);
   }
 
@@ -727,7 +752,7 @@ export class JobRunner {
     m.filled[i] = 0;
     m.verified[i] = false;
     await this.store!.trim(s, e, s);
-    if (c >= 3) throw new DownloadError('INTEGRITY', `chunk ${i} failed its hash ${c} times`);
+    if (c > this.p.maxChunkRepairs) throw new DownloadError('INTEGRITY', `chunk ${i} failed its hash ${c} times`);
   }
 
   // ---------------------------------------------------------------- whole-file mode
@@ -767,7 +792,7 @@ export class JobRunner {
         }
         m.contentType = res.headers.get('content-type');
         m.fileName = m.spec.fileName ?? fileNameFrom(res, m.url);
-        const len = isEncoded(res) ? null : contentLength(res);
+        const len = this.encoded(res) ? null : contentLength(res);
         if (len != null && m.spec.size != null && len !== m.spec.size) {
           discard(res);
           throw new SizeMismatchError(len, m.spec.size);
@@ -809,7 +834,7 @@ export class JobRunner {
         if (e instanceof DownloadError) throw e;
         attempts++;
         // Progress does not carry over between attempts, so cap attempts directly.
-        if (attempts > this.engine.options.maxRetries) throw toDownloadError(e);
+        if (attempts > this.p.maxRetries) throw toDownloadError(e);
         await this.handleFailure(e, signal, true);
       } finally {
         release?.();
@@ -874,7 +899,7 @@ export class JobRunner {
   }
 
   private integrityFailure(): never {
-    if (++this.meta.integrityResets > 1)
+    if (++this.meta.integrityResets > this.p.maxIntegrityRestarts)
       throw new DownloadError('INTEGRITY', 'downloaded data does not match the expected SHA-256, even after downloading again');
     throw new IntegrityRestart();
   }
@@ -898,7 +923,8 @@ export class JobRunner {
     this.failWindowUntil = 0;
     this.rangeTrouble = 0;
     this.corrupt.clear();
-    this.allowedConns = this.engine.options.connections;
+    this.p = jobPolicy(this.engine.options, this.meta.spec.options);
+    this.allowedConns = this.p.maxConnections;
     this.reqSize = this.meta.chunkSize;
     this.fullRequests = 0;
     this.probeNetFails = 0;
@@ -929,14 +955,14 @@ export class JobRunner {
   }
 
   private onFullRequest() {
-    if (this.reqSize < this.meta.chunkSize && ++this.fullRequests >= 3) {
+    if (this.reqSize < this.meta.chunkSize && ++this.fullRequests >= this.p.requestSizeGrowAfter) {
       this.reqSize = Math.min(this.meta.chunkSize, this.reqSize * 2);
       this.fullRequests = 0;
     }
   }
 
   private onSuccess() {
-    if (++this.successesSinceCut >= 2 && this.allowedConns < this.engine.options.connections) {
+    if (++this.successesSinceCut >= 2 && this.allowedConns < this.p.maxConnections) {
       this.allowedConns++;
       this.successesSinceCut = 0;
     }
@@ -950,30 +976,30 @@ export class JobRunner {
     if (e instanceof DOMException && e.name !== 'AbortError' && e.name !== 'NetworkError') throw storageError(e);
     const now = Date.now();
     this.lastFailure = e;
+    const p = this.p;
     let hard = false;
     let wait: number | null = null;
     if (e instanceof HttpStatusError) {
-      const s = e.status;
-      if (s === 429 || s === 503) wait = e.retryAfterMs;
-      if (s >= 400 && s < 500 && s !== 408 && s !== 429 && s !== 416) hard = true;
+      if (p.respectRetryAfter && e.retryAfterMs != null) wait = Math.min(p.maxRetryAfter, e.retryAfterMs);
+      if (!statusMatches(e.status, p.retryStatuses)) hard = true;
     }
     if (e instanceof SizeMismatchError) hard = true;
-    if (e instanceof TypeError || e instanceof StallError || e instanceof TruncatedError) {
+    if (p.adaptiveRequestSize && (e instanceof TypeError || e instanceof StallError || e instanceof TruncatedError)) {
       // Something cuts long transfers (proxy, flaky link): ask for less per request.
-      this.reqSize = Math.max(128 * 1024, Math.floor(this.reqSize / 4));
+      this.reqSize = Math.max(Math.min(p.minRequestSize, this.meta.chunkSize), Math.floor(this.reqSize / p.requestSizeShrink));
       this.fullRequests = 0;
     }
     // Several connections failing at once count as one failure.
     if (noCoalesce || now >= this.failWindowUntil) {
       this.failStreak++;
       if (hard) this.hardStreak++;
-      this.allowedConns = Math.max(1, Math.floor(this.allowedConns / 2));
+      if (p.adaptiveConnections) this.allowedConns = Math.max(1, Math.floor(this.allowedConns / 2));
       this.successesSinceCut = 0;
     }
-    const max = this.engine.options.maxRetries;
-    if (this.failStreak > max || this.hardStreak >= Math.min(3, max + 1)) throw toDownloadError(e);
-    const backoff = Math.min(15000, 250 * 2 ** (this.failStreak - 1)) * (0.75 + Math.random() * 0.5);
-    const delay = Math.min(60000, Math.max(wait ?? 0, backoff));
+    if (this.failStreak > p.maxRetries || this.hardStreak >= p.otherStatusAttempts) throw toDownloadError(e);
+    const base = Math.min(p.backoffMax, p.backoffInitial * p.backoffMultiplier ** (this.failStreak - 1));
+    const backoff = base * (1 - p.backoffJitter / 2 + Math.random() * p.backoffJitter);
+    const delay = Math.max(wait ?? 0, backoff);
     this.failWindowUntil = Math.max(this.failWindowUntil, now + delay);
     await sleep(this.failWindowUntil - now, signal);
   }
@@ -1023,7 +1049,7 @@ export class JobRunner {
   }
 
   private emitThrottled() {
-    const wait = 100 - (Date.now() - this.lastEmit);
+    const wait = this.p.progressInterval - (Date.now() - this.lastEmit);
     if (wait <= 0) this.emitNow();
     else if (!this.emitTimer) this.emitTimer = setTimeout(() => this.emitNow(), wait);
   }
@@ -1041,7 +1067,7 @@ export class JobRunner {
         this.emitThrottled();
       }
     }, 500);
-    this.cpTimer = setInterval(() => void this.checkpoint().catch(() => {}), CHECKPOINT_MS);
+    this.cpTimer = setInterval(() => void this.checkpoint().catch(() => {}), Math.max(10, this.p.checkpointInterval));
   }
 
   private async stopTimers() {
@@ -1074,16 +1100,20 @@ export class JobRunner {
 // ------------------------------------------------------------------ helpers
 
 function pickSpec(spec: DownloadSpec): Meta['spec'] {
-  const { size, sha256, chunks, headers, fileName } = spec;
-  return { size, sha256: sha256?.toLowerCase(), chunks, headers, fileName };
+  const { size, sha256, chunks, headers, fileName, options } = spec;
+  return { size, sha256: sha256?.toLowerCase(), chunks, headers, fileName, options };
 }
 
-/** Same expected file? (An unchanged spec, or one that only adds/changes the URL or headers.) */
+/**
+ * Same expected file? Only a value that contradicts an earlier one (a different size, sha256 or
+ * chunk list) means a different file. Adding a value that was not given before keeps the stored
+ * data; verification still checks it at the end.
+ */
 function sameFile(meta: Meta, spec: DownloadSpec): boolean {
   const a = meta.spec;
-  if ((a.size ?? null) !== (spec.size ?? null)) return false;
-  if ((a.sha256 ?? null) !== (spec.sha256?.toLowerCase() ?? null)) return false;
-  if (JSON.stringify(a.chunks ?? null) !== JSON.stringify(spec.chunks ?? null)) return false;
+  if (a.size != null && spec.size != null && a.size !== spec.size) return false;
+  if (a.sha256 && spec.sha256 && a.sha256 !== spec.sha256.toLowerCase()) return false;
+  if (a.chunks && spec.chunks && JSON.stringify(a.chunks) !== JSON.stringify(spec.chunks)) return false;
   return true;
 }
 

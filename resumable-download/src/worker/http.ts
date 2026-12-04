@@ -155,9 +155,19 @@ export function retryAfterMs(res: Response): number | null {
 }
 
 /** True when the body is transformed (gzip, br...), so byte offsets don't match the file. */
-export function isEncoded(res: Response): boolean {
+export function isEncoded(res: Response, opaque: string[] = []): boolean {
   const ce = res.headers.get('content-encoding');
-  return !!ce && ce.trim().toLowerCase() !== 'identity';
+  if (!ce) return false;
+  // "gzip, br" lists every coding applied; all of them must be harmless.
+  return ce
+    .split(',')
+    .map((c) => c.trim().toLowerCase())
+    .some((c) => c && c !== 'identity' && !opaque.some((o) => o.toLowerCase() === c));
+}
+
+/** Does `status` match any of '4xx', '5xx' or exact codes? */
+export function statusMatches(status: number, list: Array<number | '4xx' | '5xx'>): boolean {
+  return list.some((m) => (m === '4xx' ? status >= 400 && status < 500 : m === '5xx' ? status >= 500 && status < 600 : m === status));
 }
 
 export function isStrongEtag(etag: string | null): etag is string {

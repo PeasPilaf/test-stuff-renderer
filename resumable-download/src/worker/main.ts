@@ -23,7 +23,7 @@ function post(m: FromWorker) {
 function init(options: ResolvedOptions) {
   engine = {
     options,
-    pool: new FairPool(options.connections),
+    pool: new FairPool(options.connections, options.scheduling),
     emit: (state) => post({ t: 'state', state }),
     broadcast: (state) => channel?.postMessage(state),
   };

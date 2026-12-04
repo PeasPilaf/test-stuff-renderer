@@ -17,6 +17,16 @@ await job.start();          // resolves when the file is complete and verified
 const file = await job.getFile(); // a File backed by browser storage, not by memory
 ```
 
+Every behaviour that is a judgement call has a default and an option: what to do when a server
+cannot resume, which statuses to retry and how long to back off, how file changes are detected,
+how many repairs to attempt, adaptive request sizing, fetch settings, and more. Set them per
+manager or per job (`spec.options`). See the option tables in [API.md](API.md).
+
+```js
+const dm = createDownloadManager({ whenNotResumable: 'error', retryStatuses: ['5xx', 429] });
+dm.add({ url, options: { whenNotResumable: 'download-whole', maxConnections: 1 } }); // per-job override
+```
+
 After a reload, `dm.add` with the same `id` (the URL by default) restores the job, and `start()`
 continues where it stopped.
 
@@ -30,7 +40,7 @@ Examples: [plain HTML](examples/plain.html), [React](examples/react-example.jsx)
 - **Storage.** OPFS with a sync access handle, so chunks are written at their byte offset in any
   order. Falls back to IndexedDB (pieces stored as Blobs) where OPFS is unusable.
 - **Durability.** Data is flushed before progress is recorded, so recorded progress never claims
-  bytes that are not on disk. Checkpoints run every 250 ms.
+  bytes that are not on disk. Checkpoints run every 250 ms by default (`checkpointInterval`).
 - **Range protocol.** The first request asks for the first chunk as a range and learns the size,
   ETag, Last-Modified and whether ranges work. Later requests send `If-Range` with a strong ETag. A
   response is used only if it is a 206 whose `Content-Range` matches what was asked. A 200, a
@@ -54,7 +64,8 @@ npm run build && cd test-harness && node run.js   # about 2.5 minutes
 ```
 
 The first blind run passed 53/69. All 16 failures were library bugs (see the git log); it now
-passes 69/69. `node demo/record.cjs` records the demo apps against the same server.
+passes 69/69. `node test/options.cjs` checks that the options change behaviour (11 checks), and
+`node demo/record.cjs` records the demo apps against the same server.
 
 ## Build
 

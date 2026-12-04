@@ -1,8 +1,9 @@
 // Page-side API. No framework dependency: plain objects, promises and subscribe().
 import type { FromWorker, ToWorker } from './protocol';
 import {
-  DEFAULT_OPTIONS,
   DownloadError,
+  resolveOptions,
+  validateJobOptions,
   type DownloadSpec,
   type ErrorCode,
   type JobState,
@@ -11,7 +12,8 @@ import {
 } from './types';
 
 export { DownloadError };
-export type { ChunkHashes, DownloadSpec, ErrorCode, JobState, JobStatus, ManagerOptions } from './types';
+export { DEFAULT_POLICY } from './types';
+export type { ChunkHashes, DownloadPolicy, DownloadSpec, ErrorCode, JobOptions, JobState, JobStatus, ManagerOptions, StatusMatcher } from './types';
 
 declare const __WORKER_SOURCE__: string;
 
@@ -52,9 +54,8 @@ class Manager implements DownloadManager {
   private dead = false;
 
   constructor(options: ManagerOptions) {
-    const { workerUrl, ...rest } = options;
-    this.opts = { ...DEFAULT_OPTIONS, ...stripUndefined(rest) };
-    this.worker = makeWorker(workerUrl);
+    this.opts = resolveOptions(options);
+    this.worker = makeWorker(options.workerUrl);
     this.worker.onmessage = (e: MessageEvent<FromWorker>) => this.onMessage(e.data);
     this.worker.onerror = (e) => {
       const err = new DownloadError('STORAGE', `download worker failed: ${e.message || 'unknown error'}`);
@@ -106,6 +107,7 @@ class Manager implements DownloadManager {
 
   add(spec: DownloadSpec): DownloadJob {
     if (!spec || typeof spec.url !== 'string' || !spec.url) throw new TypeError('add() needs a url');
+    validateJobOptions(spec.options);
     const base = typeof location !== 'undefined' ? location.href : undefined;
     const url = new URL(spec.url, base).href;
     const id = spec.id ?? url;

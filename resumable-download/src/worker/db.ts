@@ -1,12 +1,12 @@
 // IndexedDB: job metadata ("jobs") and, for the IndexedDB storage backend, file pieces ("parts").
-import type { ChunkHashes, JobStatus } from '../types';
+import type { ChunkHashes, JobOptions, JobStatus } from '../types';
 
 export interface Meta {
   key: string; // `${namespace}\u0000${id}`
   ns: string;
   id: string;
   url: string;
-  spec: { size?: number; sha256?: string; chunks?: ChunkHashes; headers?: Record<string, string>; fileName?: string };
+  spec: { size?: number; sha256?: string; chunks?: ChunkHashes; headers?: Record<string, string>; fileName?: string; options?: JobOptions };
   fileKey: string;
   storage: 'opfs' | 'idb';
   status: JobStatus;

@@ -20,7 +20,10 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 export class FairPool {
   private held = new Map<string, number>();
   private waiters: Array<{ owner: string; grant: () => void; signal?: AbortSignal; onAbort?: () => void }> = [];
-  constructor(private free: number) {}
+  constructor(
+    private free: number,
+    private mode: 'fair' | 'fifo' = 'fair',
+  ) {}
 
   private take(owner: string): () => void {
     this.free--;
@@ -40,7 +43,7 @@ export class FairPool {
   private dispatch() {
     while (this.free > 0 && this.waiters.length) {
       let best = 0;
-      for (let i = 1; i < this.waiters.length; i++) {
+      for (let i = 1; this.mode === 'fair' && i < this.waiters.length; i++) {
         if ((this.held.get(this.waiters[i].owner) ?? 0) < (this.held.get(this.waiters[best].owner) ?? 0)) best = i;
       }
       const [w] = this.waiters.splice(best, 1);

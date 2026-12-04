@@ -36,8 +36,12 @@ export interface Meta {
 export interface Part {
   fileKey: string;
   offset: number;
-  blob: Blob;
+  /** A Blob, or an ArrayBuffer where the engine refuses Blobs (WebKit private sessions). */
+  blob: Blob | ArrayBuffer;
 }
+
+export const partSize = (p: Part) => (p.blob instanceof Blob ? p.blob.size : p.blob.byteLength);
+export const partBlob = (p: Part) => (p.blob instanceof Blob ? p.blob : new Blob([p.blob]));
 
 const DB_NAME = 'resumable-download';
 let dbPromise: Promise<IDBDatabase> | null = null;
@@ -81,10 +85,17 @@ export async function tx<T>(
 ): Promise<T> {
   const d = await openDb();
   const t = d.transaction(stores, mode, { durability: 'strict' } as IDBTransactionOptions);
+  // A failed request can leave t.error null (WebKit), so keep the request's own error, and never
+  // reject with null: callers classify errors by their DOMException name.
+  let reqError: DOMException | null = null;
+  const fail = () => t.error ?? reqError ?? new DOMException('IndexedDB transaction failed', 'UnknownError');
   const done = new Promise<void>((resolve, reject) => {
     t.oncomplete = () => resolve();
-    t.onerror = () => reject(t.error);
-    t.onabort = () => reject(t.error ?? new DOMException('transaction aborted', 'AbortError'));
+    t.onerror = (ev) => {
+      reqError = ((ev.target as IDBRequest | null)?.error as DOMException | null) ?? reqError;
+      reject(fail());
+    };
+    t.onabort = () => reject(fail());
   });
   const value = await fn(t);
   await done;

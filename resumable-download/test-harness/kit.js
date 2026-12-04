@@ -4,10 +4,13 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execSync } = require('child_process');
-const { chromium } = require('playwright');
+const playwright = require('playwright');
+// HARNESS_BROWSER (or run.js --browser): chromium (default), firefox or webkit.
+const BROWSER = process.env.HARNESS_BROWSER || 'chromium';
 const { fileInfo, MiB, sleep } = require('./server');
 
 class Fail extends Error {}
+class Skip extends Error {}
 
 const fmtB = (n) => (n === null || n === undefined) ? String(n)
   : Math.abs(n) >= MiB ? (n / MiB).toFixed(2) + ' MiB' : n + ' B';
@@ -147,7 +150,7 @@ class BrowserH {
   constructor(t, dir) { this.t = t; this.dir = dir; this.ctx = null; this.pages = []; }
   async launch() {
     this.t.phase = 'launching browser';
-    this.ctx = await chromium.launchPersistentContext(this.dir, {});
+    this.ctx = await playwright[BROWSER].launchPersistentContext(this.dir, {});
     this.ctx.on('close', () => { this.closed = true; });
     this.closed = false;
     this.t.contexts.add(this);
@@ -161,6 +164,7 @@ class BrowserH {
     this.pages.push(h);
     const url = `http://${host}:${this.t.port}/sc/${this.t.name}/${pagePath}`;
     if (quota) {
+      if (BROWSER !== 'chromium') throw new Skip(`needs a quota override, which only Chromium offers (CDP)`);
       await page.goto(`http://${host}:${this.t.port}/favicon.ico`).catch(() => {});
       const cdp = await this.ctx.newCDPSession(page);
       await cdp.send('Storage.overrideQuotaForOrigin', { origin: `http://${host}:${this.t.port}`, quotaSize: quota });
@@ -174,13 +178,13 @@ class BrowserH {
     for (const p of this.pages) if (!p.closed) await p.collect();
     this.t.phase = 'closing browser';
     await Promise.race([this.ctx.close().catch(() => {}), sleep(15000)]);
-    try { execSync(`pkill -9 -f -- "--user-data-dir=${this.dir}"`); } catch { /* none left */ }
+    try { execSync(`pkill -9 -f -- "${this.dir}"`); } catch { /* none left */ }
     this.t.contexts.delete(this);
   }
   // Simulate a browser crash: SIGKILL every process using this profile.
   async kill() {
     for (const p of this.pages) if (!p.closed) await p.collect();
-    try { execSync(`pkill -9 -f -- "--user-data-dir=${this.dir}"`); } catch { /* none */ }
+    try { execSync(`pkill -9 -f -- "${this.dir}"`); } catch { /* none */ }
     const t0 = Date.now();
     while (!this.closed && Date.now() - t0 < 10000) await sleep(50);
     await this.ctx.close().catch(() => {});
@@ -304,4 +308,4 @@ class TestCtx {
   }
 }
 
-module.exports = { Fail, TestCtx, PageH, BrowserH, fmtB, descState, TERMINAL, MiB, sleep };
+module.exports = { Fail, Skip, BROWSER, TestCtx, PageH, BrowserH, fmtB, descState, TERMINAL, MiB, sleep };

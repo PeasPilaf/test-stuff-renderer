@@ -64,8 +64,18 @@ npm run build && cd test-harness && node run.js   # about 2.5 minutes
 ```
 
 The first blind run passed 53/69. All 16 failures were library bugs (see the git log); it now
-passes 69/69. `node test/options.cjs` checks that the options change behaviour (11 checks), and
+passes 69/69 in Chromium. `node run.js --browser firefox` and `--browser webkit` run the same suite
+in Playwright's Firefox and WebKit: all pass except one scenario that needs a Chromium-only quota
+override (skipped), and the 2 GB scenario in WebKit, whose test build allows 1 GiB per origin (the
+library correctly stops with `QUOTA`; desktop Safari allows far more).
+
+`node test/engines.cjs` runs download, gzip, and pause/reload/resume checks in all three engines,
+each with a persistent profile and with a private session. Private WebKit refuses OPFS sync handles
+and Blobs in IndexedDB; the library falls back to IndexedDB with ArrayBuffers there.
+`node test/options.cjs` checks that the options change behaviour (11 checks), and
 `node demo/record.cjs` records the demo apps against the same server.
+
+Firefox and WebKit need `npx playwright install firefox webkit` (and `install-deps` on Linux).
 
 ## Build
 
@@ -83,3 +93,7 @@ npm run build   # dist/index.js, dist/index.global.js, dist/react.js, dist/worke
   when `size` is given.
 - Safari may delete script-written storage of sites not visited for 7 days, partial downloads
   included.
+- Tested in Playwright's Chromium, Firefox and WebKit builds on Linux, not in Safari itself, so
+  Safari-only policies (the 7-day deletion, its quota prompts) are untested.
+- Firefox shows the user a permission prompt for `navigator.storage.persist()`. Set
+  `requestPersistence: false` to avoid it.

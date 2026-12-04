@@ -1,6 +1,6 @@
 // File data storage. OPFS (random-access writes through a sync access handle) or IndexedDB
 // (append-only pieces keyed by offset). Both run inside the worker.
-import { openDb, reqP, tx, type Part } from './db';
+import { openDb, partBlob, partSize, reqP, tx, type Part } from './db';
 import { sleep } from './util';
 
 export interface DataStore {
@@ -142,6 +142,8 @@ export class IdbStore implements DataStore {
   private segs: Array<{ start: number; parts: Uint8Array[]; len: number }> = [];
   private flushing: Promise<void> = Promise.resolve();
   private static SEG_MAX = 4 * 1024 * 1024;
+  /** Whether this engine stores Blobs in IndexedDB; null until the first write. */
+  private static blobs: boolean | null = null;
   constructor(
     private fileKey: string,
     private boundary: number,
@@ -180,12 +182,23 @@ export class IdbStore implements DataStore {
   private putSegs(segs: Array<{ start: number; parts: Uint8Array[]; len: number }>) {
     const full = segs.filter((s) => s.len > 0);
     if (!full.length) return this.flushing;
-    const p = this.flushing.then(() =>
+    const put = (asBlob: boolean) =>
       tx('parts', 'readwrite', (t) => {
         const st = t.objectStore('parts');
-        for (const s of full) st.put({ fileKey: this.fileKey, offset: s.start, blob: new Blob(s.parts as BlobPart[]) } satisfies Part);
-      }),
-    );
+        for (const s of full) st.put({ fileKey: this.fileKey, offset: s.start, blob: asBlob ? new Blob(s.parts as BlobPart[]) : concat(s.parts, s.len) } satisfies Part);
+      });
+    const p = this.flushing.then(async () => {
+      if (IdbStore.blobs === false) return put(false);
+      try {
+        await put(true);
+        IdbStore.blobs = true;
+      } catch (e) {
+        // WebKit private sessions refuse Blobs in IndexedDB but take ArrayBuffers.
+        if (IdbStore.blobs !== null || isQuotaError(e)) throw e;
+        await put(false);
+        IdbStore.blobs = false;
+      }
+    });
     this.flushing = p.catch(() => {});
     return p;
   }
@@ -207,9 +220,9 @@ export class IdbStore implements DataStore {
     let got = 0;
     for (const p of parts) {
       const a = Math.max(offset, p.offset);
-      const b = Math.min(offset + length, p.offset + p.blob.size);
+      const b = Math.min(offset + length, p.offset + partSize(p));
       if (b <= a) continue;
-      const bytes = new Uint8Array(await p.blob.slice(a - p.offset, b - p.offset).arrayBuffer());
+      const bytes = p.blob instanceof Blob ? new Uint8Array(await p.blob.slice(a - p.offset, b - p.offset).arrayBuffer()) : new Uint8Array(p.blob, a - p.offset, b - a);
       out.set(bytes, a - offset);
       got += bytes.byteLength;
     }
@@ -224,7 +237,7 @@ export class IdbStore implements DataStore {
       const st = t.objectStore('parts');
       for (const p of parts) {
         if (p.offset >= keepUntil) st.delete([this.fileKey, p.offset]);
-        else if (p.offset + p.blob.size > keepUntil) st.put({ ...p, blob: p.blob.slice(0, keepUntil - p.offset) });
+        else if (p.offset + partSize(p) > keepUntil) st.put({ ...p, blob: p.blob.slice(0, keepUntil - p.offset) });
       }
     });
   }
@@ -238,8 +251,8 @@ export class IdbStore implements DataStore {
     let pos = 0;
     for (const p of parts) {
       if (p.offset !== pos) throw new DOMException(`gap or overlap at ${pos}`, 'NotReadableError');
-      blobs.push(p.blob);
-      pos += p.blob.size;
+      blobs.push(partBlob(p));
+      pos += partSize(p);
     }
     if (pos !== total) throw new DOMException(`stored size ${pos} != ${total}`, 'NotReadableError');
     return new File(blobs, name, { type });
@@ -249,4 +262,18 @@ export class IdbStore implements DataStore {
     await this.flushing;
     await tx('parts', 'readwrite', (t) => void t.objectStore('parts').delete(this.range(0, Infinity)));
   }
+}
+
+function concat(parts: Uint8Array[], len: number): ArrayBuffer {
+  const out = new Uint8Array(len);
+  let o = 0;
+  for (const p of parts) {
+    out.set(p, o);
+    o += p.byteLength;
+  }
+  return out.buffer;
+}
+
+function isQuotaError(e: unknown): boolean {
+  return e instanceof DOMException && (e.name === 'QuotaExceededError' || e.code === 22);
 }

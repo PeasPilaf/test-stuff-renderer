@@ -10,7 +10,10 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { startServer, precomputeAll } = require('./server');
-const { TestCtx, Fail } = require('./kit');
+
+// kit reads HARNESS_BROWSER when loaded, so parse --browser first.
+if (process.argv.includes('--browser')) process.env.HARNESS_BROWSER = process.argv[process.argv.indexOf('--browser') + 1];
+const { TestCtx, Fail, Skip, BROWSER } = require('./kit');
 const { scenarios } = require('./scenarios');
 
 function parseArgs(argv) {
@@ -25,6 +28,7 @@ function parseArgs(argv) {
     else if (x === '--skip-huge') a.skipHuge = true;
     else if (x === '--timeout-scale') a.timeoutScale = Number(argv[++i]) || 1;
     else if (x === '--help' || x === '-h') a.help = true;
+    else if (x === '--browser') process.env.HARNESS_BROWSER = argv[++i];
     else if (x.startsWith('-')) { console.error('unknown flag ' + x); process.exit(2); }
     else a.names.push(...x.split(',').filter(Boolean));
   }
@@ -51,7 +55,8 @@ async function runOne(def, srv, opts, tmpRoot) {
     ]);
     result = { ok: true };
   } catch (e) {
-    result = { ok: false, reason: e instanceof Fail ? e.message : `harness/runtime error: ${String(e && (e.stack || e.message) || e).split('\n').slice(0, 3).join(' | ')}` };
+    if (e instanceof Skip) result = { ok: true, skipped: e.message };
+    else result = { ok: false, reason: e instanceof Fail ? e.message : `harness/runtime error: ${String(e && (e.stack || e.message) || e).split('\n').slice(0, 3).join(' | ')}` };
   } finally {
     clearTimeout(timer);
   }
@@ -92,6 +97,7 @@ async function main() {
   precomputeAll((m) => console.log(m));
   const srv = await startServer({ port: opts.port, libDir, scenarios });
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rd-harness-'));
+  console.log(`browser: ${BROWSER}`);
   console.log(`library: ${libDir}`);
   console.log(`server:  http://localhost:${srv.port}/  (${selected.length} scenario${selected.length === 1 ? '' : 's'})\n`);
 
@@ -101,13 +107,14 @@ async function main() {
     const r = await runOne(def, srv, opts, tmpRoot);
     results.push({ name: def.name, ...r });
     const secs = (r.ms / 1000).toFixed(1).padStart(6);
-    console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${def.name}  ${secs}s${r.ok ? '' : '  ' + r.reason}`);
+    console.log(`${r.skipped ? 'SKIP' : r.ok ? 'PASS' : 'FAIL'}  ${def.name}  ${secs}s${r.skipped ? '  ' + r.skipped : r.ok ? '' : '  ' + r.reason}`);
   }
   await srv.close();
   try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
 
   const failed = results.filter((r) => !r.ok);
-  console.log(`\n${results.length - failed.length}/${results.length} passed, ${failed.length} failed  (${((Date.now() - t0) / 1000).toFixed(0)}s)`);
+  const skipped = results.filter((r) => r.skipped).length;
+  console.log(`\n${results.length - failed.length - skipped}/${results.length} passed, ${failed.length} failed, ${skipped} skipped  (${((Date.now() - t0) / 1000).toFixed(0)}s)`);
   if (failed.length) console.log('failed: ' + failed.map((r) => r.name).join(' '));
   return failed.length ? 1 : 0;
 }

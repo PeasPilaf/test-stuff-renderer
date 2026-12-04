@@ -34,6 +34,7 @@ The first run generates and hashes the test data (a few seconds) and caches the 
 | `--stub` | `HARNESS_LIB=stub` | Serve `./stub` instead of `../dist` |
 | `--lib <dir>` | `HARNESS_LIB_DIR=<dir>` | Serve the library files from another directory |
 | `--skip-huge` | `HARNESS_SKIP_HUGE=1` | Skip the multi-GB scenario (only when running all scenarios) |
+| `--browser <name>` | `HARNESS_BROWSER=<name>` | `chromium` (default), `firefox` or `webkit`. Scenarios that need a Chromium-only feature report SKIP |
 | `--timeout-scale <x>` | `HARNESS_TIMEOUT_SCALE=<x>` | Multiply the per-scenario time limit (for slow machines) |
 | `--port <n>` | `HARNESS_PORT=<n>` | Fixed server port (default: random free port) |
 | `--verbose` | `HARNESS_VERBOSE=1` | On failure, also print the last console messages of the test page |

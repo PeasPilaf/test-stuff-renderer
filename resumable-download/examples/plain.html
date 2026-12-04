@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>resumable-download: plain HTML</title>
+<!-- Serve the resumable-download folder over http://localhost or https:// and open examples/plain.html -->
+<input id="url" size="60" placeholder="URL of a large file" value="">
+<button id="go">Start</button> <button id="pause">Pause</button> <button id="cancel">Cancel</button>
+<p id="out">idle</p>
+<script src="../dist/index.global.js"></script>
+<script>
+  const dm = ResumableDownload.createDownloadManager();
+  let job = null;
+  const out = document.getElementById('out');
+  const show = (s) => {
+    const pct = s.total ? ((100 * s.bytesDone) / s.total).toFixed(1) + '%' : s.bytesDone + ' bytes';
+    out.textContent = `${s.status} ${pct} ${(s.speed / 1e6).toFixed(1)} MB/s ${s.error ? s.error.code : ''}`;
+  };
+  document.getElementById('go').onclick = async () => {
+    job = dm.add({ url: document.getElementById('url').value });
+    job.subscribe(show);
+    try {
+      await job.start();
+      const file = await job.getFile();
+      out.textContent += ` - ready: ${file.name}, ${file.size} bytes`;
+    } catch (e) {
+      out.textContent = `failed: ${e.code} ${e.message}`;
+    }
+  };
+  document.getElementById('pause').onclick = () => job?.pause();
+  document.getElementById('cancel').onclick = () => job?.cancel();
+</script>

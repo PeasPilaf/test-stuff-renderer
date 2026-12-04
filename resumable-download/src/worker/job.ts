@@ -344,8 +344,9 @@ export class JobRunner {
         if (signal.aborted) throw signal.reason;
         if (e instanceof RepairNeeded) continue;
         if (this.readFailedOffline(e)) {
-          // Verification could not read stored data while offline: wait, then verify again.
-          await this.waitOnline(signal);
+          // Verification could not read stored data while offline: wait (or, with waitForOnline
+          // off, count it as a failed attempt), then verify again.
+          await this.handleFailure(e, signal, true);
           continue;
         }
         if (e instanceof FileChangedError || e instanceof IntegrityRestart) {
@@ -403,7 +404,7 @@ export class JobRunner {
    * even of in-memory Blobs. Such a read failure is not a storage failure: retry once online.
    */
   private readFailedOffline(e: unknown): boolean {
-    return this.p.waitForOnline && this.offline() && e instanceof DOMException && e.name === 'NotReadableError';
+    return this.offline() && e instanceof DOMException && e.name === 'NotReadableError';
   }
 
   /** Offline by the worker's own navigator.onLine or by the page's (which Firefox keeps accurate). */
@@ -1035,11 +1036,13 @@ export class JobRunner {
     if (e instanceof DownloadError || e instanceof FileChangedError || e instanceof RangeUnusableError || e instanceof Stop) throw e;
     if (isQuota(e)) throw new DownloadError('QUOTA', errMessage(e));
     const p = this.p;
-    if (this.readFailedOffline(e)) {
+    const offlineRead = this.readFailedOffline(e);
+    if (offlineRead && p.waitForOnline) {
       await this.waitOnline(signal);
       return;
     }
-    if (e instanceof DOMException && e.name !== 'AbortError' && e.name !== 'NetworkError') throw storageError(e);
+    // Otherwise a read that failed only because the browser is offline counts like a network failure.
+    if (!offlineRead && e instanceof DOMException && e.name !== 'AbortError' && e.name !== 'NetworkError') throw storageError(e);
     if (p.waitForOnline && this.offline() && !(e instanceof HttpStatusError)) {
       // A failure while offline says nothing about the server: wait for the network and try again
       // without counting it against maxRetries.
@@ -1068,7 +1071,8 @@ export class JobRunner {
       if (p.adaptiveConnections) this.allowedConns = Math.max(1, Math.floor(this.allowedConns / 2));
       this.successesSinceCut = 0;
     }
-    if (this.failStreak > p.maxRetries || this.hardStreak >= p.otherStatusAttempts) throw toDownloadError(e);
+    if (this.failStreak > p.maxRetries || this.hardStreak >= p.otherStatusAttempts)
+      throw offlineRead ? new DownloadError('NETWORK', `offline: ${errMessage(e)}`) : toDownloadError(e);
     const base = Math.min(p.backoffMax, p.backoffInitial * p.backoffMultiplier ** (this.failStreak - 1));
     const backoff = base * (1 - p.backoffJitter / 2 + Math.random() * p.backoffJitter);
     const delay = Math.max(wait ?? 0, backoff);

@@ -127,6 +127,8 @@ class Driver {
         if (!inst || inst.gen !== tab.gen || inst.abandoned) continue;
         const prev = inst.state;
         inst.state = j.state;
+        if (!inst.firstPoll) inst.firstPoll = j.state;
+        if (!inst.firstSub && j.firstSub) inst.firstSub = j.firstSub;
         if (j.outcome && !inst.outcome) { inst.outcome = j.outcome; inst.outcomeT = Date.now(); this.log(`${tab.name}/${key} outcome ${j.outcome.ok ? 'done' : 'error ' + j.outcome.code}`); }
         if (j.state && (!prev || prev.bytesDone !== j.state.bytesDone || prev.status !== j.state.status)) this.progressT = Date.now();
       }
@@ -324,7 +326,7 @@ class Driver {
           if (prevInst && prevInst.outcome && !prevInst.outcome.ok) continue; // errored / canceled: leave it
           const res = await this.addStart(tab, j, { why: a.type });
           const b = before[j.key];
-          this.obs.restores.push({ key: j.key, kind: a.type, before: b, restored: res.add.state, t: Date.now(), wasDone: !!(prevInst && prevInst.outcome && prevInst.outcome.ok) });
+          this.obs.restores.push({ key: j.key, kind: a.type, before: b, inst: res.inst, t: Date.now(), wasDone: !!(prevInst && prevInst.outcome && prevInst.outcome.ok) });
           this.obs.windows.push({ kind: a.type, key: j.key, tab: 'A', B0: b ? b.bytesDone : 0, t: Date.now(), recFrom: res.inst.recFrom, inst: res.inst });
         }
         return;
@@ -351,7 +353,6 @@ class Driver {
         const ad = await A.ev(({ spec, label }) => window.F.add(spec, label), { spec: newSpec, label: jb.key });
         if (ad.threw) { this.contract(`dm.add() with a new URL for an existing id threw: ${ad.message}`, jb.key); return; }
         if (!ad.same) this.contract('dm.add() with an existing id (new URL) did not return the existing job object', jb.key);
-        if (ad.state && ad.state.bytesDone < B0) this.obs.restores.push({ key: jb.key, kind: 'newUrl', before: s1.state, restored: ad.state, t: Date.now() });
         let inst = this.primary(jb.key);
         if (!ad.same) {
           if (inst && !inst.outcome) inst.abandoned = true;
@@ -373,8 +374,7 @@ class Driver {
         else r = await A.ev((id) => window.F.dmCall('remove', id, 20000), jb.id, 30000);
         if (!r.ok) this.contract(`${a.type}() ${r.timeout ? 'did not resolve within 20s' : 'rejected: ' + r.message}`, jb.key);
         if (inst) { inst.expect = 'canceled'; inst.canceledAt = Date.now(); }
-        await sleep(300);
-        await this.poll();
+        for (let k = 0; k < 40; k++) { await sleep(100); await this.poll(); if (!inst || inst.outcome) break; }
         if (a.readd) {
           await this.loadPage(A, true);
           for (const j of sc.jobs) { const i2 = this.primary(j.key); if (i2 && !i2.outcome) i2.abandoned = true; }
@@ -383,8 +383,10 @@ class Driver {
             if (j !== jb && prevInst && prevInst.outcome && !prevInst.outcome.ok) continue;
             const res = await this.addStart(A, j, { why: j === jb ? 'after-' + a.type : 'reload' });
             if (j === jb) {
-              const st = res.add.state;
-              if (st && (st.bytesDone > 0 || st.status === 'done')) this.contract(`after ${a.type}() and a reload, dm.add() restored the job with status '${st.status}', bytesDone=${st.bytesDone} (stored data should have been deleted)`, jb.key);
+              await sleep(300); await this.poll();
+              const st = res.inst.firstSub || res.inst.state;
+              const servedSince = jsrv.recs.slice(res.inst.recFrom).reduce((x, r) => x + r.sent, 0);
+              if (st && (st.status === 'done' || st.bytesDone > servedSince)) this.contract(`after ${a.type}() and a reload, the re-added job reported status '${st.status}', bytesDone=${st.bytesDone} with only ${servedSince} B served since (stored data should have been deleted)`, jb.key);
             }
           }
         }

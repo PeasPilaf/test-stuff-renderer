@@ -84,6 +84,7 @@
           if (inSub) viol('subscribe() called the listener synchronously');
           e.subCalls++;
           const ss = snap(s); ss.t = Math.round(performance.now());
+          if (!e.firstSub) e.firstSub = ss;
           e.log.push(ss);
           if (e.log.length > 5000) e.log.splice(0, 1000);
           check('subscribe', s, e);
@@ -153,7 +154,7 @@
     for (const [label, e] of Object.entries(F.jobs)) {
       let s = null;
       try { s = e.job.getState(); check('getState', s, e); s = snap(s); } catch (err) { viol('getState() threw: ' + (err && err.message)); }
-      out[label] = { state: s, outcome: e.outcome, startCalls: e.startCalls, sawDone: e.sawDone, subCalls: e.subCalls };
+      out[label] = { state: s, outcome: e.outcome, startCalls: e.startCalls, sawDone: e.sawDone, subCalls: e.subCalls, firstSub: e.firstSub || null };
     }
     return { jobs: out, errors: F.errors.slice(), violations: F.violations.slice() };
   };

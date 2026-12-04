@@ -118,9 +118,11 @@ function evaluate(sc, obs) {
     if (clean.ok) {
       const restores = obs.restores.filter((r) => r.key === jb.key);
       for (const r of restores) {
-        if (!r.before || !r.restored) continue;
-        if (r.restored.bytesDone < r.before.bytesDone) {
-          add('EFFICIENCY', `after ${r.kind}, dm.add() restored bytesDone=${fmt(r.restored.bytesDone)} although ${fmt(r.before.bytesDone)} had been reported as durably stored before`, jb.key);
+        // the library restores stored progress asynchronously: judge the first state it reports
+        const restored = r.inst && (r.inst.firstSub || r.inst.firstPoll);
+        if (!r.before || !restored) continue;
+        if (restored.bytesDone < r.before.bytesDone) {
+          add('EFFICIENCY', `after ${r.kind}, the re-added job first reported bytesDone=${fmt(restored.bytesDone)} (status ${restored.status}) although ${fmt(r.before.bytesDone)} had been reported as durably stored before`, jb.key);
         }
       }
       const wins = obs.windows.filter((w) => w.key === jb.key);

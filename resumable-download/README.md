@@ -56,28 +56,48 @@ Examples: [plain HTML](examples/plain.html), [React](examples/react-example.jsx)
 
 ## Testing
 
-`test-harness/` is an adversarial end-to-end suite (69 scenarios, real Chromium) written by a
-separate agent that saw only `API.md`, never this source. Its server drops and stalls connections,
-returns 5xx/429 with `Retry-After`, ignores or mangles ranges, gzips on the fly, swaps the file
-mid-download, corrupts bytes, cuts long responses, and more.
+Everything runs headless in real browsers (Playwright): Chromium, Firefox and WebKit. Two suites
+were written by separate agents that saw only `API.md`, never this source, so the tests are not
+shaped around the implementation.
 
-```sh
-npm run build && cd test-harness && node run.js   # about 2.5 minutes
-```
-
-The first blind run passed 53/69. All 16 failures were library bugs (see the git log); it now
-passes 69/69 in Chromium. `node run.js --browser firefox` and `--browser webkit` run the same suite
-in Playwright's Firefox and WebKit: all pass except one scenario that needs a Chromium-only quota
-override (skipped), and the 2 GB scenario in WebKit, whose test build allows 1 GiB per origin (the
-library correctly stops with `QUOTA`; desktop Safari allows far more).
-
-`node test/engines.cjs` runs download, gzip, and pause/reload/resume checks in all three engines,
-each with a persistent profile and with a private session. Private WebKit refuses OPFS sync handles
-and Blobs in IndexedDB; the library falls back to IndexedDB with ArrayBuffers there.
-`node test/options.cjs` checks that the options change behaviour (11 checks), and
-`node demo/record.cjs` records the demo apps against the same server.
+| Command | What it does |
+|---|---|
+| `cd test-harness && node run.js [--browser firefox\|webkit]` | 69 adversarial scenarios: dropped and stalled connections, 5xx/429 with `Retry-After`, ignored or mangled ranges, on-the-fly gzip, files swapped mid-download, corrupted bytes, cut responses, crashes, a 2 GB file. About 2.5 minutes |
+| `node fuzz/run.js --runs 150 [--browser ...]` | Randomized fuzzer: random files, server personalities (about 20 traits), 23 per-request fault kinds, random options, and user actions (pause, reload, close, offline, second tab, new URL, cancel). Every failure prints a seed that replays it. See [fuzz/README.md](fuzz/README.md) |
+| `node test/engines.cjs` | Each engine with a normal profile and a private session: storage backends, gzip, parallel downloads through a cutting proxy, pause/reload/resume |
+| `node test/options.cjs` | Every judgement-call option changes behaviour (14 checks) |
+| `node demo/screenshots.cjs`, `node demo/record.cjs` | Screenshots ([docs/screenshots](docs/screenshots)) and videos of the demo apps against the adversarial server |
 
 Firefox and WebKit need `npx playwright install firefox webkit` (and `install-deps` on Linux).
+
+**What the tests found.** The harness's first blind run passed 53/69; its 16 failures were library
+bugs. Running in Firefox and WebKit, and then the fuzzer, found 13 more, all fixed (details in the
+git log):
+
+- Wrong bytes could reach `done` without a hash: bytes a server sent past its `Content-Range` were stored.
+- A failed IndexedDB write was dropped while its progress was still recorded (caught by SHA-256
+  when given).
+- IndexedDB reads missed pieces larger than 8 MiB (WebKit delivers whole bodies in one read).
+- A 206 starting earlier than asked made the job restart forever.
+- Several end states were wrong (`NETWORK` instead of `SIZE_MISMATCH` or `STORAGE`).
+- Engine differences: WebKit private sessions refuse OPFS sync handles and Blobs in IndexedDB;
+  WebKit names a locked OPFS file `InvalidStateError`; WebKit fails Blob reads while offline;
+  Firefox keeps `navigator.onLine` true in workers; Firefox keeps the connection of a cancelled
+  body, or of an aborted request that followed a redirect, open (new option `reuseRedirectTarget`).
+
+**Results now:**
+
+| | Chromium | Firefox | WebKit |
+|---|---|---|---|
+| Adversarial harness (69) | 69/69 | 68 pass, 1 skipped* | 67 pass, 1 skipped*, 2 GB stops with `QUOTA`** |
+| Engine checks (normal + private) | pass | pass | pass |
+| Option checks | 14/14 | | |
+| Fuzzer, previous batch on fresh seeds | 149/150 | 80/80 | 78/80 |
+
+The three fuzzer failures in that batch are fixed (seeds 40105, 60028, 60039 now pass).
+\* The skipped scenario fakes a small quota through a Chromium-only DevTools call.
+\*\* This WebKit build allows 1 GiB per site, and the library correctly refuses before downloading;
+desktop Safari allows far more. Not tested: Safari itself, mobile browsers, WKWebView apps.
 
 ## Build
 

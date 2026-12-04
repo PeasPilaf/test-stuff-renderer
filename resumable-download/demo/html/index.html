@@ -1,0 +1,51 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>resumable-download · plain HTML demo</title>
+<link rel="stylesheet" href="../shared.css">
+<h1>Plain HTML demo</h1>
+<p class="sub">No framework: one &lt;script&gt; tag and <code>job.subscribe()</code>. Files come from <code>?files=</code>.</p>
+<div class="bar"><button id="all">Start all</button><button id="pauseAll">Pause all</button><button id="reload">Reload page</button></div>
+<div id="jobs"></div>
+<script src="../../dist/index.global.js"></script>
+<script>
+  const fmt = (n) => n == null ? '?' : n >= 1e9 ? (n / 1e9).toFixed(2) + ' GB' : (n / 1e6).toFixed(1) + ' MB';
+  const files = JSON.parse(new URLSearchParams(location.search).get('files') || '[]');
+  const dm = ResumableDownload.createDownloadManager({ namespace: 'demo-html' });
+  const jobs = files.map((f) => {
+    const job = dm.add(f);
+    const el = document.createElement('div');
+    el.className = 'job';
+    el.innerHTML = `<div class="row"><span class="label"></span><span class="pill"></span>
+      <button data-a="start">Start</button><button data-a="pause">Pause</button><button data-a="cancel">Cancel</button></div>
+      <progress max="1" value="0"></progress><div class="meta"></div><div class="err"></div><div class="log"></div>`;
+    el.querySelector('.label').textContent = f.label || f.url;
+    document.getElementById('jobs').append(el);
+    const log = el.querySelector('.log');
+    let last = '';
+    const render = (s) => {
+      el.querySelector('.pill').className = 'pill ' + s.status;
+      el.querySelector('.pill').textContent = s.status;
+      const p = el.querySelector('progress');
+      p.max = s.total || 1; p.value = s.status === 'done' ? p.max : s.bytesDone;
+      el.querySelector('.meta').textContent =
+        `${fmt(s.bytesDone)} / ${fmt(s.total)} · ${(s.speed / 1e6).toFixed(1)} MB/s · ranges: ${s.resumable ?? '?'}` +
+        (s.status === 'done' && f.sha256 ? ' · SHA-256 verified ✓' : '');
+      el.querySelector('.err').textContent = s.error && s.status === 'error' ? `${s.error.code}: ${s.error.message}` : '';
+      el.querySelector('[data-a=start]').disabled = ['downloading', 'queued', 'verifying', 'done'].includes(s.status);
+      el.querySelector('[data-a=pause]').disabled = !['downloading', 'queued'].includes(s.status);
+      const line = `${s.status}${s.error && s.status === 'error' ? ' ' + s.error.code : ''}`;
+      if (line !== last) { last = line; log.textContent += `${new Date().toLocaleTimeString()} ${line} @ ${fmt(s.bytesDone)}\n`; log.scrollTop = 1e9; }
+    };
+    job.subscribe(render);
+    render(job.getState());
+    const start = () => job.start().catch(() => {}); // errors are shown from state
+    el.querySelector('[data-a=start]').onclick = start;
+    el.querySelector('[data-a=pause]').onclick = () => job.pause();
+    el.querySelector('[data-a=cancel]').onclick = () => job.cancel();
+    return { job, start };
+  });
+  document.getElementById('all').onclick = () => jobs.forEach((j) => j.start());
+  document.getElementById('pauseAll').onclick = () => jobs.forEach((j) => j.job.pause());
+  document.getElementById('reload').onclick = () => location.reload();
+  window.demo = { dm, jobs };
+</script>

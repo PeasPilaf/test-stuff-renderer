@@ -60,6 +60,11 @@ export class JobRunner {
   private corrupt = new Map<number, number>();
   private allowedConns: number;
   private successesSinceCut = 0;
+  /** Bytes asked for per request. Shrinks when connections keep getting cut, grows back on success. */
+  private reqSize: number;
+  private fullRequests = 0;
+  /** Consecutive probe attempts that failed before any response arrived. */
+  private probeNetFails = 0;
   // speed
   private liveBytes = 0;
   private speedMark = { t: 0, bytes: 0 };
@@ -73,6 +78,7 @@ export class JobRunner {
     public meta: Meta,
   ) {
     this.allowedConns = engine.options.connections;
+    this.reqSize = meta.chunkSize;
     this.state = this.snapshot(meta.status);
   }
 
@@ -349,7 +355,7 @@ export class JobRunner {
     let ifRange: string | null = null;
     if (range) {
       headers.set('Range', `bytes=${range[0]}-${range[1]}`);
-      if (isStrongEtag(this.meta.etag) && !this.meta.etagUnreliable) headers.set('If-Range', (ifRange = this.meta.etag));
+      if (isStrongEtag(this.meta.etag)) headers.set('If-Range', (ifRange = this.meta.etag));
     }
     try {
       const res = await fetch(this.meta.url, { headers, signal: req.signal, cache: 'no-store', redirect: 'follow' });
@@ -387,22 +393,20 @@ export class JobRunner {
     throw new HttpStatusError(res.status, retryAfterMs(res));
   }
 
-  /** Compares the response's validators with the stored ones. Throws FileChangedError on a change. */
+  /**
+   * Compares the response's validators with the stored ones. Throws FileChangedError on a change.
+   * A different ETag always counts as a change (Last-Modified has 1 s resolution, so an equal
+   * Last-Modified proves nothing). Last-Modified is only compared when there are no ETags.
+   */
   private checkValidators(res: Response) {
     const m = this.meta;
     const et = res.headers.get('etag');
     const lm = res.headers.get('last-modified');
-    const hashBacked = !!(m.spec.sha256 || m.spec.chunks);
-    const etagSame = !!(m.etag && et && etagCore(m.etag) === etagCore(et));
-    if (m.etag && et && !etagSame && !m.etagUnreliable) {
-      if ((m.lastModified && lm && lm === m.lastModified) || (!m.lastModified && !lm && hashBacked)) {
-        // Same file served with node-specific ETags (common behind load balancers).
-        m.etagUnreliable = true;
-      } else throw new FileChangedError(`ETag ${m.etag} -> ${et}`);
+    if (m.etag && et) {
+      if (etagCore(m.etag) !== etagCore(et)) throw new FileChangedError(`ETag ${m.etag} -> ${et}`);
+      return;
     }
-    if (m.lastModified && lm && lm !== m.lastModified && !(etagSame && !m.etagUnreliable)) {
-      throw new FileChangedError(`Last-Modified ${m.lastModified} -> ${lm}`);
-    }
+    if (m.lastModified && lm && lm !== m.lastModified) throw new FileChangedError(`Last-Modified ${m.lastModified} -> ${lm}`);
   }
 
   // ---------------------------------------------------------------- probe
@@ -418,8 +422,30 @@ export class JobRunner {
       try {
         release = await this.engine.pool.acquire(signal);
         this.setStatus('downloading');
-        const want = m.spec.size != null ? Math.min(m.chunkSize, Math.max(1, m.spec.size)) : m.chunkSize;
-        const { res, req } = await this.open([0, want - 1], signal);
+        const want = m.spec.size != null ? Math.min(this.reqSize, Math.max(1, m.spec.size)) : this.reqSize;
+        // Range requests that keep failing before any response arrives can be a server that
+        // compresses on the fly (Chromium rejects an encoded 206 outright). Try a plain request.
+        const plain = this.probeNetFails >= 2;
+        let opened: { res: Response; req: Req };
+        try {
+          opened = await this.open(plain ? null : [0, want - 1], signal);
+          this.probeNetFails = 0;
+        } catch (e) {
+          if (e instanceof TypeError) this.probeNetFails++;
+          throw e;
+        }
+        const { res, req } = opened;
+        if (plain && res.ok && res.status !== 206) {
+          this.assertStatus(res);
+          m.fileName = m.spec.fileName ?? fileNameFrom(res, m.url);
+          m.contentType = res.headers.get('content-type');
+          this.learnValidators(res);
+          m.resumable = false;
+          const r = { res, req };
+          release();
+          release = null;
+          return r;
+        }
         if (res.status === 416) {
           const cr = parseContentRange(res.headers.get('content-range'));
           discard(res);
@@ -492,6 +518,8 @@ export class JobRunner {
       } catch (e) {
         if (e instanceof DownloadError) throw e;
         await this.handleFailure(e, signal);
+        // The first range was accepted before the failure: keep it and continue in range mode.
+        if (m.resumable === true && m.total != null) return null;
       } finally {
         release?.();
       }
@@ -547,17 +575,24 @@ export class JobRunner {
       }
       return -1;
     };
+    const unfinished = () => {
+      for (let i = 0; i < n; i++) {
+        const [s, e] = this.chunkBounds(i);
+        if (m.filled[i] < e - s) return true;
+      }
+      return false;
+    };
     const { ac: phase, dispose } = childController(signal);
     const worker = async (k: number) => {
       for (;;) {
         if (phase.signal.aborted) throw phase.signal.reason;
-        if (k >= this.allowedConns) {
-          if (pick() === -1) return;
-          await sleep(300, phase.signal);
+        if (!unfinished()) return;
+        const i = k < this.allowedConns ? pick() : -1;
+        if (i === -1) {
+          // Nothing to take right now (connection budget cut, or the rest is in flight elsewhere).
+          await sleep(200, phase.signal);
           continue;
         }
-        const i = pick();
-        if (i === -1) return;
         inflight.add(i);
         let release: (() => void) | null = null;
         try {
@@ -590,17 +625,15 @@ export class JobRunner {
     const m = this.meta;
     const [cs, ce] = this.chunkBounds(i);
     const start = cs + m.filled[i];
-    const { res, req, ifRange } = await this.open([start, ce - 1], signal);
+    const end = Math.min(ce, start + this.reqSize); // exclusive
+    const { res, req, ifRange } = await this.open([start, end - 1], signal);
     let handedOff = false;
     try {
       if (res.status === 200) {
         discard(res);
-        // A 200 to If-Range means the validator did not match: either the file changed
-        // (checkValidators throws) or this server node uses a different ETag (now marked unreliable).
+        // A 200 to If-Range usually means the file changed (checkValidators throws then).
         this.checkValidators(res);
-        const et = res.headers.get('etag');
-        if (ifRange && et && etagCore(et) !== etagCore(ifRange)) throw new BadRangeError('If-Range validator did not match');
-        throw this.rangeProblem('server ignored the range and sent the whole file');
+        throw this.rangeProblem(ifRange ? 'If-Range was not honoured' : 'server ignored the range and sent the whole file');
       }
       if (res.status === 416) {
         const cr = parseContentRange(res.headers.get('content-range'));
@@ -632,16 +665,17 @@ export class JobRunner {
         throw this.rangeProblem('206 without Content-Range');
       } else {
         const len = contentLength(res);
-        if (len != null && len > ce - start) {
+        if (len != null && len > end - start) {
           discard(res);
-          throw this.rangeProblem(`206 body of ${len} bytes for a ${ce - start} byte range`);
+          throw this.rangeProblem(`206 body of ${len} bytes for a ${end - start} byte range`);
         }
       }
       this.checkValidators(res);
       handedOff = true;
       const got = await this.consumeRange(i, start, res, req);
-      if (got === 0) throw new TruncatedError(0, ce - start);
+      if (got === 0) throw new TruncatedError(0, end - start);
       this.rangeTrouble = 0;
+      if (got >= end - start) this.onFullRequest();
       this.onSuccess();
       if (m.filled[i] === ce - cs && m.spec.chunks) await this.verifyChunk(i);
     } finally {
@@ -867,6 +901,9 @@ export class JobRunner {
     this.rangeTrouble = 0;
     this.corrupt.clear();
     this.allowedConns = this.engine.options.connections;
+    this.reqSize = this.meta.chunkSize;
+    this.fullRequests = 0;
+    this.probeNetFails = 0;
   }
 
   private async resetAll() {
@@ -893,6 +930,13 @@ export class JobRunner {
     this.hardStreak = 0;
   }
 
+  private onFullRequest() {
+    if (this.reqSize < this.meta.chunkSize && ++this.fullRequests >= 3) {
+      this.reqSize = Math.min(this.meta.chunkSize, this.reqSize * 2);
+      this.fullRequests = 0;
+    }
+  }
+
   private onSuccess() {
     if (++this.successesSinceCut >= 2 && this.allowedConns < this.engine.options.connections) {
       this.allowedConns++;
@@ -916,6 +960,11 @@ export class JobRunner {
       if (s >= 400 && s < 500 && s !== 408 && s !== 429 && s !== 416) hard = true;
     }
     if (e instanceof SizeMismatchError) hard = true;
+    if (e instanceof TypeError || e instanceof StallError || e instanceof TruncatedError) {
+      // Something cuts long transfers (proxy, flaky link): ask for less per request.
+      this.reqSize = Math.max(128 * 1024, Math.floor(this.reqSize / 4));
+      this.fullRequests = 0;
+    }
     // Several connections failing at once count as one failure.
     if (noCoalesce || now >= this.failWindowUntil) {
       this.failStreak++;

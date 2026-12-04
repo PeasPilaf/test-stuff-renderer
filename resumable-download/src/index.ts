@@ -114,6 +114,8 @@ class Manager implements DownloadManager {
     if (!job) {
       job = new DownloadJob(this, id, url);
       this.jobs.set(id, job);
+    } else if (job.getState().url !== url) {
+      job._setState({ ...job.getState(), url });
     }
     void this.call<JobState>({ t: 'add', spec: full }).then(
       (state) => job!._setState(state),
@@ -200,7 +202,12 @@ export class DownloadJob {
   }
 
   start(): Promise<void> {
-    if (this.run) return this.run.promise;
+    if (this.run) {
+      // Still pending (e.g. paused): ask the worker to continue, keep the same promise.
+      void this.manager.requestPersistence();
+      this.manager.call<JobState>({ t: 'start', id: this.id }).then(() => this.settle(), (e) => this.run && this.finish(this.run, e));
+      return this.run.promise;
+    }
     let resolve!: () => void, reject!: (e: unknown) => void;
     const promise = new Promise<void>((a, b) => {
       resolve = a;

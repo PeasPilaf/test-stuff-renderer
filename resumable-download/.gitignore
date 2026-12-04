@@ -2,3 +2,4 @@ node_modules/
 dist/
 demo/react/app.js
 test-harness/.cache/
+demo/videos/

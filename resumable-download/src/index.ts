@@ -63,7 +63,17 @@ class Manager implements DownloadManager {
       this.pending.clear();
     };
     this.post({ t: 'init', options: this.opts });
+    // Forward the page's online status: Firefox keeps navigator.onLine true inside workers.
+    if (typeof window !== 'undefined' && typeof navigator !== 'undefined' && 'onLine' in navigator) {
+      this.post({ t: 'online', online: navigator.onLine });
+      window.addEventListener('online', this.onOnline);
+      window.addEventListener('offline', this.onOnline);
+    }
   }
+
+  private onOnline = () => {
+    if (!this.dead) this.post({ t: 'online', online: navigator.onLine });
+  };
 
   private post(m: ToWorker) {
     if (this.dead) throw new DownloadError('STORAGE', 'download manager was destroyed');
@@ -142,6 +152,10 @@ class Manager implements DownloadManager {
 
   destroy() {
     if (this.dead) return;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', this.onOnline);
+      window.removeEventListener('offline', this.onOnline);
+    }
     const done = () => {
       this.dead = true;
       this.worker.terminate();

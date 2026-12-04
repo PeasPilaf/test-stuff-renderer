@@ -57,7 +57,7 @@ Retries
 | `backoffInitial`, `backoffMax`, `backoffMultiplier`, `backoffJitter` | `250`, `15000`, `2`, `0.5` | Wait before attempt n: `min(max, initial * multiplier^(n-1))`, spread by ± jitter/2 |
 | `respectRetryAfter` | `true` | Wait as long as a `Retry-After` header asks |
 | `maxRetryAfter` | `60000` | Longest `Retry-After` wait honoured, ms |
-| `waitForOnline` | `true` | Send no requests while `navigator.onLine` is false |
+| `waitForOnline` | `true` | Send no requests while offline (`navigator.onLine` false in the page or the worker; checked again every 5 s), and do not count failures while offline against `maxRetries` |
 
 Servers and byte ranges
 

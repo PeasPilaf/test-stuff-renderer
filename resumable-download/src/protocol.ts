@@ -10,7 +10,9 @@ export type ToWorker =
   | { t: 'getFile'; rid: number; id: string }
   | { t: 'list'; rid: number }
   | { t: 'remove'; rid: number; id: string }
-  | { t: 'shutdown'; rid: number };
+  | { t: 'shutdown'; rid: number }
+  /** The page's online status (Firefox does not update navigator.onLine inside workers). */
+  | { t: 'online'; online: boolean };
 
 export type FromWorker =
   | { t: 'state'; state: JobState }

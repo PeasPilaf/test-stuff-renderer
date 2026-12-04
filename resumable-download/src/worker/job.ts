@@ -31,6 +31,8 @@ export interface Engine {
   pool: FairPool;
   emit(state: JobState): void;
   broadcast(state: JobState): void;
+  /** The page's navigator.onLine, forwarded by the page; undefined until known. */
+  pageOnline?: boolean;
 }
 
 /** Abort reasons for user actions. */
@@ -69,6 +71,8 @@ export class JobRunner {
   private probeNetFails = 0;
   /** Final URL after a redirect, used for later requests of this run (reuseRedirectTarget). */
   private target: string | null = null;
+  /** Length at which the last whole-file body ended cleanly but short of spec.size. */
+  private cleanEndAt: number | null = null;
   // speed
   private liveBytes = 0;
   private speedMark = { t: 0, bytes: 0 };
@@ -389,8 +393,13 @@ export class JobRunner {
     }
   }
 
+  /** Offline by the worker's own navigator.onLine or by the page's (which Firefox keeps accurate). */
+  private offline(): boolean {
+    return navigator.onLine === false || this.engine.pageOnline === false;
+  }
+
   private async waitOnline(signal: AbortSignal) {
-    if (!this.p.waitForOnline || navigator.onLine !== false) return;
+    if (!this.p.waitForOnline || !this.offline()) return;
     await new Promise<void>((resolve, reject) => {
       const on = () => {
         self.removeEventListener('online', on);
@@ -852,9 +861,13 @@ export class JobRunner {
         if (overflow) throw new SizeMismatchError(pos + 1, limit);
         if (len != null && pos !== len) throw new TruncatedError(pos, len);
         if (m.spec.size != null && pos !== m.spec.size) {
-          // The body ended cleanly. With a Content-Length (even of an encoded body) the browser has
-          // checked that the response is complete, so the file simply has another size.
-          if (res.headers.has('content-length')) throw new SizeMismatchError(pos, m.spec.size);
+          // The body ended cleanly. With a Content-Length (even of an encoded body) or chunked
+          // framing, the browser has checked that the response is complete, so the file simply has
+          // another size. Without either (a body that ends when the connection closes), a cut looks
+          // the same as a clean end: only the same length twice in a row counts as the real size.
+          const framed = res.headers.has('content-length') || /chunked/i.test(res.headers.get('transfer-encoding') ?? '');
+          if (framed || this.cleanEndAt === pos) throw new SizeMismatchError(pos, m.spec.size);
+          this.cleanEndAt = pos;
           throw new TruncatedError(pos, m.spec.size);
         }
         m.total = pos;
@@ -962,6 +975,7 @@ export class JobRunner {
     this.fullRequests = 0;
     this.probeNetFails = 0;
     this.target = null;
+    this.cleanEndAt = null;
   }
 
   private async resetAll() {
@@ -1008,9 +1022,16 @@ export class JobRunner {
     if (e instanceof DownloadError || e instanceof FileChangedError || e instanceof RangeUnusableError || e instanceof Stop) throw e;
     if (isQuota(e)) throw new DownloadError('QUOTA', errMessage(e));
     if (e instanceof DOMException && e.name !== 'AbortError' && e.name !== 'NetworkError') throw storageError(e);
+    const p = this.p;
+    if (p.waitForOnline && this.offline() && !(e instanceof HttpStatusError)) {
+      // A failure while offline says nothing about the server: wait for the network and try again
+      // without counting it against maxRetries.
+      this.lastFailure = e;
+      await this.waitOnline(signal);
+      return;
+    }
     const now = Date.now();
     this.lastFailure = e;
-    const p = this.p;
     let hard = false;
     let wait: number | null = null;
     if (e instanceof HttpStatusError) {

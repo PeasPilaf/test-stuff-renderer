@@ -117,6 +117,10 @@ async function handle(m: ToWorker): Promise<unknown> {
       }
       return;
     }
+    case 'online':
+      if (engine) engine.pageOnline = m.online;
+      if (m.online) self.dispatchEvent(new Event('online')); // wakes jobs waiting in waitOnline
+      return;
     case 'shutdown': {
       await Promise.all([...runners.values()].map(async (p) => (await p).shutdown().catch(() => {})));
       channel?.close();

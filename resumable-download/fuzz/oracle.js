@@ -98,7 +98,8 @@ function evaluate(sc, obs) {
       else if (s && (!s.error || s.error.code !== code)) add('CONTRACT', `${where}state.error.code ${s.error && s.error.code} differs from the rejection code ${code}`, jb.key);
       const why = ev.plausible[code];
       if (!why) {
-        add('CONTRACT', `${where}ended in ${code} ("${short(o.message)}") but nothing in the scenario could cause it (${ev.summary})`, jb.key);
+        // In a recoverable scenario the primary failure is not finishing; otherwise the code itself is wrong.
+        add(A.recoverable ? 'LIVENESS' : 'CONTRACT', `${where}ended in ${code} ("${short(o.message)}")${A.recoverable ? ' in a recoverable scenario, and' : ' but'} nothing the server did explains that code (${ev.summary})`, jb.key);
         continue;
       }
       if (A.recoverable) {
@@ -109,7 +110,8 @@ function evaluate(sc, obs) {
     }
 
     // ---- old URL use after re-adding with a new URL ----
-    for (const u of obs.oldUrlUse.filter((x) => x.key === jb.key)) {
+    // (skipped when a second tab holds the same id: it was added with the old URL)
+    for (const u of obs.oldUrlUse.filter((x) => x.key === jb.key && !(obs.twoTabs && obs.twoTabs.key === jb.key))) {
       const old = srv.recs.filter((r) => r.t > u.since + 50 && (r.variant === 'a' || r.variant === 'rd') && r.method !== 'OPTIONS');
       // a redirect from b never goes to a, so any request to a/rd after the re-add is the old URL
       if (old.length) add('CONTRACT', `after dm.add() with a new URL, ${old.length} request(s) still went to the old URL (answered 403)`, jb.key);
@@ -230,7 +232,7 @@ function evidence(sc, jb, pol, recs, obs, srv) {
   const failRun = maxRun(recs.filter((r) => r.method === 'GET' && !(r.status >= 300 && r.status < 400)), (r) => isNoProgressFail(r), (r) => r.sent >= 65536 || (r.finished && !r.fault));
   const errRun = maxRun(recs.filter((r) => r.method === 'GET' && !(r.status >= 300 && r.status < 400)), (r) => !!r.errStatus, (r) => r.sent >= 65536 || (r.finished && !r.fault));
   const otherErr = errStatuses.filter((c) => !statusRetryable(c, pol.retryStatuses)).length;
-  return { plausible, summary, failRun, errRun, otherErr, offline };
+  return { plausible, summary, failRun, errRun, otherErr, offline, preResponseRun, pra };
 }
 
 function isNoProgressFail(r) {
@@ -253,6 +255,9 @@ function exonerate(code, ev, pol) {
   if ((code === 'NETWORK' || code === 'HTTP_ERROR') && ev.failRun >= pol.maxRetries) return `${ev.failRun} consecutive failed requests >= maxRetries (${pol.maxRetries})`;
   if (code === 'HTTP_ERROR' && ev.otherErr >= pol.otherStatusAttempts) return `${ev.otherErr} non-retryable error statuses >= otherStatusAttempts (${pol.otherStatusAttempts})`;
   if (code === 'NETWORK' && ev.offline && pol.waitForOnline === false) return 'offline with waitForOnline=false';
+  // documented: plainRequestAfter pre-response range failures in a row -> one plain request; if it works,
+  // ranges count as unusable (NOT_RESUMABLE with whenNotResumable: 'error')
+  if (code === 'NOT_RESUMABLE' && ev.pra > 0 && ev.preResponseRun >= ev.pra) return `${ev.preResponseRun} range requests in a row failed before any response (plainRequestAfter=${ev.pra})`;
   return null;
 }
 

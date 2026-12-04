@@ -115,6 +115,11 @@ What to configure on servers you control:
   `Access-Control-Allow-Headers: Range, If-Range` (preflight for the Range header) and
   `Access-Control-Expose-Headers: Content-Range, ETag, Last-Modified, Content-Disposition`.
   On S3, R2 and GCS these are the `AllowedHeaders` and `ExposeHeaders` of the bucket's CORS rules.
+- **Redirects** (Hugging Face `resolve` URLs, signed CDN URLs) are followed. After the first
+  redirect, later requests of the same run go straight to the final URL, and back to the original URL
+  if that answers 401, 403, 404 or 410 (`reuseRedirectTarget`). Besides saving a round trip, this
+  avoids a Firefox problem: aborting a request that followed a redirect does not close its
+  connection, and stalled connections then use up Firefox's 6 connections per host.
 - **Signed URLs that expire.** Use a stable `id` and add the job again with a fresh URL: the stored
   progress is kept as long as the file is the same.
 
@@ -296,6 +301,10 @@ createDownloadManager({ fetchOptions: { credentials: 'include' } });
 
 // Separate apps on one origin.
 createDownloadManager({ namespace: 'editor-assets' });
+
+// Always ask the original URL, even after a redirect (for example a redirect that must be
+// re-evaluated per request).
+createDownloadManager({ reuseRedirectTarget: false });
 ```
 
 Invalid values and unknown option names throw a `TypeError` at once.

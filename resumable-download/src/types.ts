@@ -94,6 +94,13 @@ export interface DownloadPolicy {
   opaqueEncodings: string[];
   /** Accept 206 responses whose Content-Range is unreadable (CORS) when spec.size is given. Default true. */
   allowHiddenContentRange: boolean;
+  /**
+   * After a redirect, send later requests of the same run straight to the final URL, and go back to
+   * the original URL if it answers 401, 403, 404 or 410 (an expired signed URL). Saves a round trip
+   * per request, and Firefox does not close the connection of an aborted request that followed a
+   * redirect, which can use up its connections per host. Default true.
+   */
+  reuseRedirectTarget: boolean;
 
   // --- detecting a changed file -----------------------------------------------------------
   /** Treat a different ETag as a changed file. Default true. */
@@ -209,6 +216,7 @@ export const DEFAULT_POLICY: DownloadPolicy = {
   maxBadRangeResponses: 4,
   opaqueEncodings: [],
   allowHiddenContentRange: true,
+  reuseRedirectTarget: true,
   compareETag: true,
   compareLastModified: true,
   sendIfRange: true,

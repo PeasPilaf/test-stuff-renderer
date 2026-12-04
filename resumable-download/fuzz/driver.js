@@ -315,10 +315,11 @@ class Driver {
         for (const j of sc.jobs) { const inst = this.primary(j.key); if (inst && !inst.outcome) inst.abandoned = true; }
         if (a.type === 'reload') await this.loadPage(A, true);
         else if (a.type === 'closeReopen') {
+          // open the replacement first: in Firefox, closing the last page closes the window
           A.alive = false;
-          await A.page.close({ runBeforeUnload: false }).catch(() => {});
           const nt = await this.openTab('A');
           nt.gen = A.gen + 1;
+          await A.page.close({ runBeforeUnload: false }).catch(() => {});
         } else {
           const r = await A.ev(() => window.F.dmCall('destroy'));
           if (!r.ok) this.contract(`dm.destroy() threw: ${r.message}`);

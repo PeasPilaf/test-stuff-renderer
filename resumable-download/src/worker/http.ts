@@ -86,9 +86,15 @@ export class Req {
     clearTimeout(this.timer);
     this.ac.abort(reason);
   }
+  /**
+   * Done with this request. Also aborts it: cancelling only the body stream leaves the connection
+   * open in Firefox, which then keeps receiving a response nobody reads. Aborting a request whose
+   * body was fully read changes nothing.
+   */
   dispose() {
     clearTimeout(this.timer);
     this.parent.removeEventListener('abort', this.onParent);
+    if (!this.ac.signal.aborted) this.ac.abort(new DOMException('request no longer needed', 'AbortError'));
   }
   /** The real cause of a failure: our abort reason if we aborted, else the thrown error. */
   cause(e: unknown): unknown {

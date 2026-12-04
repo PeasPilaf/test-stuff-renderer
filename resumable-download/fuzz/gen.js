@@ -346,10 +346,36 @@ function applyInject(sc, inject) {
       if (jb.spec.size !== undefined) jb.spec.size = jb.size;
       jb.truth.sizeWrong = jb.truth.shaWrong = jb.truth.chunksWrong = false;
       jb.change = null; jb.versions = jb.versions.slice(0, 1);
-      sc.personality.ranges = 'honor'; sc.options.chunkSize = 256 * KiB;
+      Object.assign(sc.personality, { ranges: 'honor', acceptRanges: 'bytes', encoding: 'identity', crTotal: 'size', rangeAdjust: 'exact', etag: 'strong', lastModified: 'fixed', host: 'same', redirect: 'none', cors: 'full', head: 'ok', gone: null });
+      sc.options.chunkSize = 256 * KiB;
+      if (jb.spec.options) delete jb.spec.options.chunkSize;
     }
   }
   sc.injected = inject;
+}
+
+// Minimization knobs for a failing seed (run.js --override JSON).
+//   noHash, noSize, noFaults, noActions, onlyJob: n, faults: [...], personality: {...},
+//   options: {...} (manager options), policy: {...} (policy options, applied to the manager), size: n
+function applyOverride(sc, ov) {
+  if (ov.onlyJob !== undefined) {
+    const n = ov.onlyJob;
+    sc.jobs = [sc.jobs[n]]; sc.jobs[0].key = 'j0'; sc.jobs[0].idx = 0;
+    sc.actions = sc.actions.filter((a) => a.job === n).map((a) => ({ ...a, job: 0 }));
+  }
+  for (const j of sc.jobs) {
+    if (ov.noHash) { delete j.spec.sha256; delete j.spec.chunks; j.truth.shaWrong = j.truth.chunksWrong = false; }
+    if (ov.noSize) { delete j.spec.size; j.truth.sizeWrong = false; }
+    if (ov.noFaults) j.faults = [];
+    if (ov.faults) j.faults = ov.faults;
+    if (ov.size !== undefined) { j.size = ov.size; j.versions = [{ ...j.versions[0], size: ov.size }]; j.change = null; if (j.spec.size !== undefined) j.spec.size = ov.size; }
+  }
+  if (ov.noActions) sc.actions = [];
+  if (ov.personality) Object.assign(sc.personality, ov.personality);
+  if (ov.options) Object.assign(sc.options, ov.options);
+  if (ov.policy) { Object.assign(sc.options, ov.policy); Object.assign(sc.policy, ov.policy); }
+  sc.override = ov;
+  return sc;
 }
 
 // ---------------------------------------------------------------------------
@@ -450,4 +476,4 @@ function changeIsDetectable(sc, jb, pol) {
   return false;
 }
 
-module.exports = { generate, materialize, assess, FAULTS, statusRetryable, changeIsDetectable };
+module.exports = { generate, applyOverride, materialize, assess, FAULTS, statusRetryable, changeIsDetectable };

@@ -29,6 +29,7 @@ PLAYWRIGHT_BROWSERS_PATH=/path/to/browsers node fuzz/run.js --browser firefox   
 | `--lib DIR` | Serve another build (for example `test-harness/stub`, a deliberately naive library) |
 | `--inject corrupt\|crLie` | Self-test: corrupt bytes without giving any hash; the oracle must report CORRECTNESS |
 | `--mode recoverable\|hostile` | Force the scenario class |
+| `--override JSON` | Minimize a seed: `{"noHash":true,"noSize":true,"noFaults":true,"noActions":true,"onlyJob":0,"faults":[{"kind":"long206","p":0.1}],"personality":{...},"options":{...},"policy":{...},"size":N}` |
 | `--timeout-scale X` | Multiply time limits (slow machines) |
 
 Every failure prints a one-line `repro:` command. Results are also written to

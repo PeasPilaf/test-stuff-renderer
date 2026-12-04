@@ -218,10 +218,24 @@ export class IdbStore implements DataStore {
   private async parts(lo: number, hi: number): Promise<Part[]> {
     return tx('parts', 'readonly', (t) => reqP(t.objectStore('parts').getAll(this.range(lo, hi)) as IDBRequest<Part[]>));
   }
+  /** The piece that starts at or before `offset` (it may cover it), whatever its size. */
+  private async partBefore(offset: number): Promise<Part | null> {
+    return tx('parts', 'readonly', (t) => {
+      const range = IDBKeyRange.bound([this.fileKey, 0], [this.fileKey, offset]);
+      return new Promise<Part | null>((resolve, reject) => {
+        const c = t.objectStore('parts').openCursor(range, 'prev');
+        c.onsuccess = () => resolve((c.result?.value as Part | undefined) ?? null);
+        c.onerror = () => reject(c.error);
+      });
+    });
+  }
   async read(offset: number, length: number) {
     await this.flush();
-    const lo = Math.max(0, offset - IdbStore.SEG_MAX * 2);
-    const parts = await this.parts(lo, offset + length);
+    // Pieces can be any size (one stream read can be many MB), so find the piece covering
+    // `offset` exactly instead of looking back a fixed distance.
+    const first = await this.partBefore(offset);
+    const rest = await this.parts(offset + 1, offset + length);
+    const parts = first ? [first, ...rest.filter((p) => p.offset !== first.offset)] : rest;
     const out = new Uint8Array(length);
     let got = 0;
     for (const p of parts) {

@@ -67,6 +67,8 @@ export class JobRunner {
   private fullRequests = 0;
   /** Consecutive probe attempts that failed before any response arrived. */
   private probeNetFails = 0;
+  /** Final URL after a redirect, used for later requests of this run (reuseRedirectTarget). */
+  private target: string | null = null;
   // speed
   private liveBytes = 0;
   private speedMark = { t: 0, bytes: 0 };
@@ -160,6 +162,7 @@ export class JobRunner {
     this.meta.spec = pickSpec(spec);
     this.p = jobPolicy(this.engine.options, this.meta.spec.options);
     if (spec.url !== this.meta.url || spec.headers !== undefined || spec.options !== undefined) {
+      if (spec.url !== this.meta.url) this.target = null;
       this.meta.url = spec.url;
       if (!this.running) await putMeta(this.meta);
       this.state = { ...this.state, url: spec.url };
@@ -324,7 +327,10 @@ export class JobRunner {
     for (;;) {
       try {
         let first: { res: Response; req: Req; release: () => void } | null = null;
-        if (this.meta.resumable === null || this.meta.total === null) first = await this.probe(signal);
+        // Probe when range support is unknown, or ranges work but the size is unknown. Once ranges
+        // proved unusable (resumable === false), download whole without probing again: a server
+        // can answer the first range correctly and later ones wrongly.
+        if (this.meta.resumable === null || (this.meta.resumable && this.meta.total === null)) first = await this.probe(signal);
         if (this.meta.total === 0) return;
         if (this.meta.resumable) await this.rangeDownload(signal);
         else await this.wholeDownload(signal, first);
@@ -364,9 +370,18 @@ export class JobRunner {
       headers.set('Range', `bytes=${range[0]}-${range[1]}`);
       if (this.p.sendIfRange && this.p.compareETag && isStrongEtag(this.meta.etag)) headers.set('If-Range', (ifRange = this.meta.etag));
     }
+    const url = (this.p.reuseRedirectTarget && this.target) || this.meta.url;
     try {
-      const res = await fetch(this.meta.url, { ...this.p.fetchOptions, headers, signal: req.signal } as RequestInit);
+      const res = await fetch(url, { ...this.p.fetchOptions, headers, signal: req.signal } as RequestInit);
       req.touch();
+      if (url !== this.meta.url && [401, 403, 404, 410].includes(res.status)) {
+        // The redirect target expired or went away: ask the original URL again.
+        discard(res);
+        req.dispose();
+        this.target = null;
+        return this.open(range, signal);
+      }
+      if (this.p.reuseRedirectTarget && res.redirected && res.url) this.target = res.url;
       return { res, req, ifRange };
     } catch (e) {
       req.dispose();
@@ -524,7 +539,7 @@ export class JobRunner {
         m.verified = new Array(n).fill(false);
         await this.ensureSpace(total);
         this.state = this.snapshot('downloading');
-        await this.consumeRange(0, 0, res, req);
+        await this.consumeRange(0, 0, res, req, 0, cr ? cr.end + 1 : want);
         this.onSuccess();
         return null;
       } catch (e) {
@@ -680,9 +695,11 @@ export class JobRunner {
           discard(res);
           throw new FileChangedError(`size ${m.total} -> ${cr.total}`);
         }
-        if (cr.start !== start) {
+        // A 206 may start earlier than asked (servers that align ranges): skip the extra bytes.
+        // One that starts later, or ends before the start, does not contain what was asked.
+        if (cr.start > start || cr.end < start) {
           discard(res);
-          throw this.rangeProblem(`asked for ${start}-, got ${cr.start}-`);
+          throw this.rangeProblem(`asked for ${start}-, got ${cr.start}-${cr.end}`);
         }
       } else if (!m.rangeHeaderHidden) {
         discard(res);
@@ -696,7 +713,10 @@ export class JobRunner {
       }
       this.checkValidators(res);
       handedOff = true;
-      const got = await this.consumeRange(i, start, res, req);
+      // Store only what Content-Range vouches for: bytes past its end (inside a longer body) are not
+      // the file's. Without a readable Content-Range, only what was asked for.
+      const limit = Math.min(ce, cr ? cr.end + 1 : end);
+      const got = await this.consumeRange(i, start, res, req, cr ? start - cr.start : 0, limit);
       if (got === 0) throw new TruncatedError(0, end - start);
       this.rangeTrouble = 0;
       if (got >= end - start) this.onFullRequest();
@@ -714,12 +734,19 @@ export class JobRunner {
   }
 
   /** Streams a 206 body into chunk i starting at absolute offset `start`. Returns bytes stored. */
-  private async consumeRange(i: number, start: number, res: Response, req: Req): Promise<number> {
+  private async consumeRange(i: number, start: number, res: Response, req: Req, skip = 0, limit?: number): Promise<number> {
     const m = this.meta;
-    const [, ce] = this.chunkBounds(i);
+    const ce = Math.min(this.chunkBounds(i)[1], limit ?? Infinity);
     let pos = start;
     const store = this.store!;
     await pump(res, req, async (d) => {
+      if (skip > 0) {
+        // Leading bytes before the requested start (a 206 that starts earlier than asked).
+        const n = Math.min(skip, d.byteLength);
+        skip -= n;
+        d = d.subarray(n);
+        if (d.byteLength === 0) return true;
+      }
       const room = ce - pos;
       const piece = d.byteLength > room ? d.subarray(0, room) : d;
       try {
@@ -824,7 +851,12 @@ export class JobRunner {
         });
         if (overflow) throw new SizeMismatchError(pos + 1, limit);
         if (len != null && pos !== len) throw new TruncatedError(pos, len);
-        if (m.spec.size != null && pos !== m.spec.size) throw new TruncatedError(pos, m.spec.size);
+        if (m.spec.size != null && pos !== m.spec.size) {
+          // The body ended cleanly. With a Content-Length (even of an encoded body) the browser has
+          // checked that the response is complete, so the file simply has another size.
+          if (res.headers.has('content-length')) throw new SizeMismatchError(pos, m.spec.size);
+          throw new TruncatedError(pos, m.spec.size);
+        }
         m.total = pos;
         if (this.store!.kind === 'opfs') await this.store!.setSize(pos);
         this.onSuccess();
@@ -929,6 +961,7 @@ export class JobRunner {
     this.reqSize = this.meta.chunkSize;
     this.fullRequests = 0;
     this.probeNetFails = 0;
+    this.target = null;
   }
 
   private async resetAll() {

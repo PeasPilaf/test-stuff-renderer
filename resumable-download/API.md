@@ -68,6 +68,7 @@ Servers and byte ranges
 | `maxBadRangeResponses` | `4` | Wrong answers to range requests in a row before ranges count as unusable |
 | `opaqueEncodings` | `[]` | `Content-Encoding` values the browser does not decode and that should be treated as plain bytes, so ranges over them stay usable. Any other encoding makes ranges unusable |
 | `allowHiddenContentRange` | `true` | Accept a 206 whose `Content-Range` is unreadable (CORS without `Access-Control-Expose-Headers`) when `spec.size` is given |
+| `reuseRedirectTarget` | `true` | After a redirect, send the run's later requests straight to the final URL; go back to the original URL when that answers 401, 403, 404 or 410 (an expired signed URL). Each `start()` begins from the original URL |
 
 Detecting a changed file
 

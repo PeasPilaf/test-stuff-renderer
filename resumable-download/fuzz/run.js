@@ -6,7 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const playwright = require('playwright');
-const { generate, materialize, assess } = require('./gen');
+const { generate, applyOverride, materialize, assess } = require('./gen');
 const { startServer } = require('./server');
 const { runScenario } = require('./driver');
 const { evaluate } = require('./oracle');
@@ -31,6 +31,7 @@ function parseArgs(argv) {
     else if (x === '--out') a.out = next();
     else if (x === '--describe') a.describe = true;
     else if (x === '--dump') a.dump = next();
+    else if (x === '--override') { try { a.override = JSON.parse(next()); } catch (e) { console.error('--override needs JSON: ' + e.message); process.exit(2); } }
     else if (x === '--help' || x === '-h') a.help = true;
     else { console.error('unknown argument ' + x); process.exit(2); }
   }
@@ -71,7 +72,7 @@ function describe(sc) {
 
 function repro(a, seed) {
   const env = a.browser !== 'chromium' ? `PLAYWRIGHT_BROWSERS_PATH=${process.env.PLAYWRIGHT_BROWSERS_PATH || '<path>'} ` : '';
-  return `${env}node fuzz/run.js --seed ${seed} --browser ${a.browser}${a.inject ? ' --inject ' + a.inject : ''}${a.mode ? ' --mode ' + a.mode : ''}${a.lib ? ' --lib ' + a.lib : ''} --verbose`;
+  return `${env}node fuzz/run.js --seed ${seed} --browser ${a.browser}${a.inject ? ' --inject ' + a.inject : ''}${a.mode ? ' --mode ' + a.mode : ''}${a.lib ? ' --lib ' + a.lib : ''}${a.override ? ` --override '${JSON.stringify(a.override)}'` : ''} --verbose`;
 }
 
 async function main() {
@@ -82,7 +83,7 @@ async function main() {
   const base = a.seed !== null ? a.seed : (Date.now() % 1000000);
   const over = { inject: a.inject, mode: a.mode };
   if (a.describe) {
-    for (let i = 0; i < (a.runs || 1); i++) console.log(`seed ${base + i}: ${describe(materialize(generate(base + i, over)))}`);
+    for (let i = 0; i < (a.runs || 1); i++) console.log(`seed ${base + i}: ${describe(materialize(a.override ? applyOverride(generate(base + i, over), a.override) : generate(base + i, over)))}`);
     return 0;
   }
   const srv = await startServer({ libDir });
@@ -104,7 +105,7 @@ async function main() {
       if (a.runs !== null && next >= a.runs) return;
       if (a.time !== null && Date.now() - t0 > a.time * 1000) return;
       const seed = base + next++;
-      const sc = materialize(generate(seed, over));
+      const sc = materialize(a.override ? applyOverride(generate(seed, over), a.override) : generate(seed, over));
       const desc = describe(sc);
       const klass = sc.jobs.every((j) => assess(sc, j).recoverable) ? 'recoverable' : 'hostile';
       if (a.verbose) console.log(`seed ${seed}: ${desc}`);

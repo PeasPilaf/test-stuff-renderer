@@ -10,9 +10,54 @@ const ROOT = path.resolve(__dirname, '..');
 const raw = Buffer.alloc(3 * MiB, 7);
 const scenarios = [
   { name: 'gz', server: { gzip: true } },
+  { name: 'plain', server: {} },
+  {
+    name: 'redir', // redirects every request to the 'plain' scenario's copy of the file
+    server: {
+      route: async (req, res, ctx, sub) => {
+        ctx.reqs.push({ redirect: true });
+        res.writeHead(302, { Location: `/sc/plain/f/${sub}`, 'Cache-Control': 'no-store' });
+        res.end();
+      },
+    },
+  },
   { name: 'noranges', server: { ranges: 'ignore' } },
   { name: 'nf', server: { plan: () => ({ status: 404, body: 'nope' }) } },
   { name: 'slow', server: { throttle: 8 * MiB } },
+  {
+    name: 'signer', // a redirect to a fresh "signed" URL each time
+    server: {
+      route: async (req, res, ctx) => {
+        ctx.state.n = (ctx.state.n || 0) + 1;
+        ctx.reqs.push({ redirect: true });
+        res.writeHead(302, { Location: `/sc/signed/t${ctx.state.n}/x.bin`, 'Cache-Control': 'no-store' });
+        res.end();
+      },
+    },
+  },
+  {
+    name: 'signed', // each signed URL works for 3 requests, then answers 403 (expired)
+    server: {
+      route: async (req, res, ctx, sub) => {
+        const tok = sub.split('/')[0];
+        const used = (ctx.state[tok] = (ctx.state[tok] || 0) + 1);
+        ctx.reqs.push({ tok, expired: used > 3 });
+        if (used > 3) {
+          res.writeHead(403);
+          return res.end('expired');
+        }
+        const m = /bytes=(\d+)-(\d+)/.exec(req.headers.range || '');
+        const h = { ETag: '"x1"', 'Content-Type': 'application/octet-stream' };
+        if (m) {
+          const a = +m[1], b = Math.min(+m[2], raw.length - 1);
+          res.writeHead(206, { ...h, 'Content-Range': `bytes ${a}-${b}/${raw.length}`, 'Content-Length': b - a + 1 });
+          return res.end(raw.subarray(a, b + 1));
+        }
+        res.writeHead(200, { ...h, 'Content-Length': raw.length });
+        res.end(raw);
+      },
+    },
+  },
   {
     name: 'opaque', // ranges work, body is sent as-is but labelled with an encoding the browser does not decode
     server: {
@@ -85,6 +130,32 @@ const check = (name, ok, detail) => { results.push(ok); console.log(`${ok ? 'PAS
   check('unknown encoding, defaults: treated as not resumable', r.ok && r.state.resumable === false, JSON.stringify(r));
   r = await run({ opaqueEncodings: ['x-enc'] }, { url: `${origin}/sc/opaque/x.bin` });
   check("opaqueEncodings ['x-enc']: ranges used", r.ok && r.state.resumable === true, JSON.stringify(r));
+
+  // reuseRedirectTarget: later requests skip the redirect, or (false) every request follows it.
+  for (const reuse of [true, false]) {
+    const redirs = srv.ctx('redir').reqs.length;
+    const reqs = srv.ctx('plain').reqs.length;
+    r = await run({ reuseRedirectTarget: reuse, chunkSize: 2 * MiB }, { url: `${origin}/sc/redir/alpha.bin`, sha256: alpha.sha256 });
+    const nRedir = srv.ctx('redir').reqs.length - redirs;
+    const nReqs = srv.ctx('plain').reqs.length - reqs;
+    check(
+      `redirecting server, reuseRedirectTarget ${reuse}: ${reuse ? 'one redirect, then the final URL' : 'every request follows the redirect'}`,
+      r.ok && (reuse ? nRedir === 1 && nReqs > 1 : nRedir === nReqs && nReqs > 1),
+      `${JSON.stringify(r)} redirects=${nRedir} requests=${nReqs}`,
+    );
+  }
+
+  {
+    const expired = () => srv.ctx('signed').reqs.filter((x) => x.expired).length;
+    const e0 = expired(), r0 = srv.ctx('signer').reqs.length;
+    r = await run({ chunkSize: 256 * 1024, connections: 1, ...fast }, { url: `${origin}/sc/signer/x.bin` });
+    const nExp = expired() - e0, nRedir = srv.ctx('signer').reqs.length - r0;
+    check(
+      'expired redirect target (403): goes back to the original URL and finishes',
+      r.ok && r.state.bytesDone === raw.length && nExp > 0 && nRedir > 1,
+      `${JSON.stringify(r)} expired=${nExp} redirects=${nRedir}`,
+    );
+  }
 
   const bad = await page.evaluate(() => {
     const out = [];

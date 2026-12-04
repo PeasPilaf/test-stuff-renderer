@@ -26,7 +26,8 @@
       el.querySelector('.pill').className = 'pill ' + s.status;
       el.querySelector('.pill').textContent = s.status;
       const p = el.querySelector('progress');
-      p.max = s.total || 1; p.value = s.status === 'done' ? p.max : s.bytesDone;
+      if (s.total == null && s.status !== 'done') p.removeAttribute('value'); // size unknown: indeterminate
+      else { p.max = s.total || 1; p.value = s.status === 'done' ? p.max : s.bytesDone; }
       el.querySelector('.meta').textContent =
         `${fmt(s.bytesDone)} / ${fmt(s.total)} · ${(s.speed / 1e6).toFixed(1)} MB/s · ranges: ${s.resumable ?? '?'}` +
         (s.status === 'done' && f.sha256 ? ' · SHA-256 verified ✓' : '');

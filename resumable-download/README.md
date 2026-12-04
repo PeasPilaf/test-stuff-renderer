@@ -42,6 +42,20 @@ Examples: [plain HTML](examples/plain.html), [React](examples/react-example.jsx)
   connection count halved on failures and raised again on success, waiting for `online`.
 - **Tabs.** A Web Lock per job: one tab downloads, others wait in `queued` and mirror its progress.
 
+## Testing
+
+`test-harness/` is an adversarial end-to-end suite (69 scenarios, real Chromium) written by a
+separate agent that saw only `API.md`, never this source. Its server drops and stalls connections,
+returns 5xx/429 with `Retry-After`, ignores or mangles ranges, gzips on the fly, swaps the file
+mid-download, corrupts bytes, cuts long responses, and more.
+
+```sh
+npm run build && cd test-harness && node run.js   # about 2.5 minutes
+```
+
+The first blind run passed 53/69. All 16 failures were library bugs (see the git log); it now
+passes 69/69. `node demo/record.cjs` records the demo apps against the same server.
+
 ## Build
 
 ```sh

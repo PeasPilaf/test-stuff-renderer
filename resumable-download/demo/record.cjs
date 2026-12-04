@@ -141,7 +141,7 @@ async function record(srv, kind) {
   const browser = await chromium.launch();
   const dir = path.join(OUT, 'raw-' + kind);
   fs.rmSync(dir, { recursive: true, force: true });
-  const ctx = await browser.newContext({ viewport: { width: 1100, height: 760 }, recordVideo: { dir, size: { width: 1100, height: 760 } } });
+  const ctx = await browser.newContext({ viewport: { width: 1100, height: 900 }, recordVideo: { dir, size: { width: 1100, height: 900 } } });
   const page = await ctx.newPage();
   page.on('pageerror', (e) => console.log(`[${kind}] page error:`, e.message));
   await page.goto(url);

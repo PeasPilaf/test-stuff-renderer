@@ -23,11 +23,11 @@ import {
   retryAfterMs,
 } from './http';
 import { IdbStore, OpfsStore, opfsSupported, type DataStore } from './store';
-import { Semaphore, childController, errMessage, sha256Hex, sleep } from './util';
+import { FairPool, childController, errMessage, sha256Hex, sleep } from './util';
 
 export interface Engine {
   options: ResolvedOptions;
-  pool: Semaphore;
+  pool: FairPool;
   emit(state: JobState): void;
   broadcast(state: JobState): void;
 }
@@ -317,7 +317,7 @@ export class JobRunner {
   private async download(signal: AbortSignal) {
     for (;;) {
       try {
-        let first: { res: Response; req: Req } | null = null;
+        let first: { res: Response; req: Req; release: () => void } | null = null;
         if (this.meta.resumable === null || this.meta.total === null) first = await this.probe(signal);
         if (this.meta.total === 0) return;
         if (this.meta.resumable) await this.rangeDownload(signal);
@@ -415,12 +415,12 @@ export class JobRunner {
    * First request: asks for the first chunk as a range. Learns size, validators and range support.
    * Returns a 200 response (ranges ignored) to be used as the whole-file download, else null.
    */
-  private async probe(signal: AbortSignal): Promise<{ res: Response; req: Req } | null> {
+  private async probe(signal: AbortSignal): Promise<{ res: Response; req: Req; release: () => void } | null> {
     const m = this.meta;
     for (;;) {
       let release: (() => void) | null = null;
       try {
-        release = await this.engine.pool.acquire(signal);
+        release = await this.engine.pool.acquire(this.meta.key, signal);
         this.setStatus('downloading');
         const want = m.spec.size != null ? Math.min(this.reqSize, Math.max(1, m.spec.size)) : this.reqSize;
         // Range requests that keep failing before any response arrives can be a server that
@@ -441,8 +441,7 @@ export class JobRunner {
           m.contentType = res.headers.get('content-type');
           this.learnValidators(res);
           m.resumable = false;
-          const r = { res, req };
-          release();
+          const r = { res, req, release };
           release = null;
           return r;
         }
@@ -470,10 +469,9 @@ export class JobRunner {
           m.resumable = false;
           if (res.status === 200) {
             this.successesSinceCut++;
-            const r = { res, req };
-            release();
+            const r = { res, req, release };
             release = null;
-            return r; // reuse this body as the whole-file download
+            return r; // reuse this body (and its connection slot) as the whole-file download
           }
           discard(res);
           req.dispose();
@@ -596,7 +594,7 @@ export class JobRunner {
         inflight.add(i);
         let release: (() => void) | null = null;
         try {
-          release = await this.engine.pool.acquire(phase.signal);
+          release = await this.engine.pool.acquire(this.meta.key, phase.signal);
           this.setStatus('downloading');
           await this.fetchChunk(i, phase.signal);
         } catch (e) {
@@ -734,7 +732,7 @@ export class JobRunner {
 
   // ---------------------------------------------------------------- whole-file mode
 
-  private async wholeDownload(signal: AbortSignal, first: { res: Response; req: Req } | null) {
+  private async wholeDownload(signal: AbortSignal, first: { res: Response; req: Req; release: () => void } | null) {
     const m = this.meta;
     let attempts = 0;
     for (;;) {
@@ -749,10 +747,10 @@ export class JobRunner {
         await this.checkpoint();
         let res: Response;
         if (first) {
-          ({ res, req } = first);
+          ({ res, req, release } = first);
           first = null;
         } else {
-          release = await this.engine.pool.acquire(signal);
+          release = await this.engine.pool.acquire(this.meta.key, signal);
           this.setStatus('downloading');
           ({ res, req } = await this.open(null, signal));
         }

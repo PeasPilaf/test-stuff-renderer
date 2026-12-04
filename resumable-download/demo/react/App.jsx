@@ -33,7 +33,7 @@ function Job({ spec }) {
         <button disabled={!['downloading', 'queued'].includes(s.status)} onClick={() => job.pause()}>Pause</button>
         <button onClick={() => job.cancel()}>Cancel</button>
       </div>
-      <progress max={s.total || 1} value={s.status === 'done' ? s.total || 1 : s.bytesDone} />
+      {s.total == null && s.status !== 'done' ? <progress /> : <progress max={s.total || 1} value={s.status === 'done' ? s.total || 1 : s.bytesDone} />}
       <div className="meta">
         {fmt(s.bytesDone)} / {fmt(s.total)} · {(s.speed / 1e6).toFixed(1)} MB/s · ranges: {String(s.resumable ?? '?')}
         {s.status === 'done' && spec.sha256 ? ' · SHA-256 verified ✓' : ''}

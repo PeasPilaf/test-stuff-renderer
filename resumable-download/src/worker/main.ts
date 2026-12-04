@@ -5,7 +5,7 @@ import { DownloadError } from '../types';
 import { deleteMeta, listMeta, metaKey, type Meta } from './db';
 import { JobRunner, type Engine } from './job';
 import { IdbStore, OpfsStore } from './store';
-import { Semaphore, errMessage } from './util';
+import { FairPool, errMessage } from './util';
 
 const scope = self as unknown as {
   postMessage(m: FromWorker): void;
@@ -23,7 +23,7 @@ function post(m: FromWorker) {
 function init(options: ResolvedOptions) {
   engine = {
     options,
-    pool: new Semaphore(options.connections),
+    pool: new FairPool(options.connections),
     emit: (state) => post({ t: 'state', state }),
     broadcast: (state) => channel?.postMessage(state),
   };

@@ -66,7 +66,9 @@ export class OpfsStore implements DataStore {
         this.h = (await (this.fh as any).createSyncAccessHandle()) as SyncHandle;
         return;
       } catch (e) {
-        if (i >= 20 || (e as DOMException)?.name !== 'NoModificationAllowedError') throw e;
+        // Chromium and Firefox say NoModificationAllowedError, WebKit says InvalidStateError.
+        const name = (e as DOMException)?.name;
+        if (i >= 20 || (name !== 'NoModificationAllowedError' && name !== 'InvalidStateError')) throw e;
         await sleep(250);
       }
     }
@@ -234,7 +236,8 @@ export class IdbStore implements DataStore {
     // Pieces can be any size (one stream read can be many MB), so find the piece covering
     // `offset` exactly instead of looking back a fixed distance.
     const first = await this.partBefore(offset);
-    const rest = await this.parts(offset + 1, offset + length);
+    // Pieces after `offset` (none when the read is 1 byte: that key range would be empty).
+    const rest = length > 1 ? await this.parts(offset + 1, offset + length) : [];
     const parts = first ? [first, ...rest.filter((p) => p.offset !== first.offset)] : rest;
     const out = new Uint8Array(length);
     let got = 0;

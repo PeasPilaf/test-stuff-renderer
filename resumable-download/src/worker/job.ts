@@ -343,6 +343,11 @@ export class JobRunner {
       } catch (e) {
         if (signal.aborted) throw signal.reason;
         if (e instanceof RepairNeeded) continue;
+        if (this.readFailedOffline(e)) {
+          // Verification could not read stored data while offline: wait, then verify again.
+          await this.waitOnline(signal);
+          continue;
+        }
         if (e instanceof FileChangedError || e instanceof IntegrityRestart) {
           if (e instanceof FileChangedError && ++this.meta.resets > this.p.maxFileChanges)
             throw new DownloadError('FILE_CHANGED', 'the file kept changing on the server during the download');
@@ -391,6 +396,14 @@ export class JobRunner {
       req.dispose();
       throw req.cause(e);
     }
+  }
+
+  /**
+   * WebKit (at least under Playwright's offline emulation) fails every Blob read while offline,
+   * even of in-memory Blobs. Such a read failure is not a storage failure: retry once online.
+   */
+  private readFailedOffline(e: unknown): boolean {
+    return this.p.waitForOnline && this.offline() && e instanceof DOMException && e.name === 'NotReadableError';
   }
 
   /** Offline by the worker's own navigator.onLine or by the page's (which Firefox keeps accurate). */
@@ -1021,8 +1034,12 @@ export class JobRunner {
     if (signal.aborted) throw signal.reason;
     if (e instanceof DownloadError || e instanceof FileChangedError || e instanceof RangeUnusableError || e instanceof Stop) throw e;
     if (isQuota(e)) throw new DownloadError('QUOTA', errMessage(e));
-    if (e instanceof DOMException && e.name !== 'AbortError' && e.name !== 'NetworkError') throw storageError(e);
     const p = this.p;
+    if (this.readFailedOffline(e)) {
+      await this.waitOnline(signal);
+      return;
+    }
+    if (e instanceof DOMException && e.name !== 'AbortError' && e.name !== 'NetworkError') throw storageError(e);
     if (p.waitForOnline && this.offline() && !(e instanceof HttpStatusError)) {
       // A failure while offline says nothing about the server: wait for the network and try again
       // without counting it against maxRetries.

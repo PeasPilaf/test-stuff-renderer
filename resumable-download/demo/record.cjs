@@ -186,7 +186,9 @@ async function record(srv, kind) {
   }
 }
 
-(async () => {
+module.exports = { scenarios, files, overlay, allSettled, sleep };
+
+if (require.main === module) (async () => {
   fs.mkdirSync(OUT, { recursive: true });
   precomputeAll((m) => console.log(m));
   const srv = await startServer({ port: 0, libDir: path.join(ROOT, 'dist'), scenarios });

@@ -143,6 +143,9 @@ async function serveFile(req, res, run, job, variant, srvApi) {
   const P = sc.personality;
   const host = (req.headers.host || '').replace(/:\d+$/, '');
   const cross = host === '127.0.0.1';
+  // Any request whose Origin differs from this host (including "null" after a cross-origin
+  // redirect) is a CORS request and gets the personality's CORS treatment.
+  const corsReq = !!req.headers.origin && req.headers.origin !== `http://${req.headers.host}`;
   const rec = {
     i: job.recs.length, t: Date.now(), method: req.method, variant, host,
     range: req.headers.range || null, ifRange: req.headers['if-range'] || null,
@@ -153,7 +156,7 @@ async function serveFile(req, res, run, job, variant, srvApi) {
   run.touch();
   res.on('close', () => { if (!rec.finished) rec.closedEarly = true; rec.closedAt = Date.now(); run.touch(); });
 
-  if (cross) corsHeaders(req, res, P.cors);
+  if (corsReq) corsHeaders(req, res, P.cors);
   if (req.method === 'OPTIONS') {
     rec.preflight = true;
     if (P.cors === 'none') { rec.status = 405; res.writeHead(405); res.end(); rec.finished = true; return; }
@@ -275,7 +278,7 @@ async function serveFile(req, res, run, job, variant, srvApi) {
       start = Math.floor(start / 65536) * 65536;
       endB = Math.min(size - 1, Math.ceil((endB + 1) / 65536) * 65536 - 1 + 65536);
     } else if (P.rangeAdjust === 'shrink') {
-      endB = Math.min(endB, start + Math.max(0, Math.floor((endB - start) / 2)));
+      endB = Math.min(endB, start + (P.shrinkCap || 262144) - 1);
     }
   }
   let len = Math.max(0, endB - start + 1);
@@ -292,7 +295,10 @@ async function serveFile(req, res, run, job, variant, srvApi) {
   if (status === 206) {
     const tot = P.crTotal === 'star' || fk === 'crStar' ? '*' : String(size);
     headers['Content-Range'] = `bytes ${start}-${endB}/${tot}`;
-    if (fk === 'badCR') headers['Content-Range'] = fr.pick([`bytes=${start}-${endB}/${size}`, `bytes ${start}-${endB}`, `${start}-${endB}/${size}`, `bytes ${endB}-${start}/${size}`, 'bytes */*', `bytes ${start}-${endB}/${start}`]);
+    // badCR: unparseable / self-contradictory, but never a plausible different total
+    if (fk === 'badCR') headers['Content-Range'] = fr.pick([`bytes=${start}-${endB}/${size}`, `bytes ${start}-${endB}`, `${start}-${endB}/${size}`, `bytes ${endB + 1}-${start}/${size}`, 'bytes */*', 'bytes x-y/z']);
+    // crTotalLie: well-formed, but claims a different file size
+    if (fk === 'crTotalLie') headers['Content-Range'] = `bytes ${start}-${endB}/${size + fr.pick([1, 1000, 1 << 20])}`;
     if (fk === 'short206' && len > 1) { bodyLen = fr.int(0, len - 1); declaredLen = bodyLen; }
     if (fk === 'long206') { tail = fr.int(1, 65536); declaredLen = len + tail; }
     if (fk === 'wrongLabel') {

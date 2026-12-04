@@ -252,7 +252,8 @@ export class JobRunner {
           this.setStatus('paused');
         }
       } else {
-        const err = toDownloadError(e);
+        // A storage failure aborts the run with its own reason; report that, not the AbortError.
+        const err = toDownloadError(signal.aborted && signal.reason instanceof DownloadError ? signal.reason : e);
         await this.checkpoint().catch(() => {});
         this.meta.status = 'error';
         this.meta.error = { code: err.code, message: err.message };
@@ -1067,7 +1068,15 @@ export class JobRunner {
         this.emitThrottled();
       }
     }, 500);
-    this.cpTimer = setInterval(() => void this.checkpoint().catch(() => {}), Math.max(10, this.p.checkpointInterval));
+    this.cpTimer = setInterval(
+      () =>
+        void this.checkpoint().catch((e) => {
+          // Storage failed under a running download: stop it rather than keep downloading bytes
+          // that cannot be stored (the data and its progress stay consistent either way).
+          if (!this.ac?.signal.aborted) this.ac?.abort(storageError(e));
+        }),
+      Math.max(10, this.p.checkpointInterval),
+    );
   }
 
   private async stopTimers() {

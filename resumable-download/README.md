@@ -5,7 +5,9 @@ download manager does: parallel byte-range requests, pause and resume (also acro
 browser restarts), retries with backoff, and SHA-256 verification with re-download of bad chunks.
 
 No framework dependency. Works with plain `<script>` tags, React, Vue, Svelte, Angular, Solid,
-and any bundler. The full contract is in [API.md](API.md).
+and any bundler. **Start with the [usage guide](docs/GUIDE.md)**; the exact contract is in [API.md](API.md).
+
+![Demo app downloading four files from a misbehaving server](docs/screenshots/html-chromium-1-downloading.png)
 
 ```js
 import { createDownloadManager } from 'resumable-download';

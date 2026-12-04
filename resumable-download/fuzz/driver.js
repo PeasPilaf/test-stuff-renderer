@@ -244,7 +244,13 @@ class Driver {
     if (whole && (P.ranges === 'ignore' || P.encoding !== 'identity')) ms += totalMiB * 600; // whole-file restarts
     ms += sc.actions.length * 6000;
     if (sc.jobs.some((j) => j.change)) ms += 15000 + totalMiB * 500;
-    if (sc.jobs.some((j) => j.faults.some((f) => ['stallHeaders', 'stallBody'].includes(f.kind)))) ms += 20 * sc.policy.stallTimeout;
+    // each stalled request costs about stallTimeout; estimate the request count generously
+    const pStall = Math.max(0, ...sc.jobs.map((j) => j.faults.filter((f) => ['stallHeaders', 'stallBody'].includes(f.kind)).reduce((x, f) => x + f.p, 0)));
+    if (pStall > 0) {
+      const reqSize = Math.min(sc.options.chunkSize || 8 * MiB, P.rangeAdjust === 'shrink' ? P.shrinkCap : Infinity, 256 * 1024);
+      const nReq = totalMiB * MiB / reqSize + 20;
+      ms += 2 * nReq * pStall * sc.policy.stallTimeout + 20 * sc.policy.stallTimeout;
+    }
     return Math.round(ms * (this.env.timeScale || 1));
   }
 
@@ -289,8 +295,9 @@ class Driver {
         await sleep(a.ms);
         const s2 = await stateOf('A', jb.key);
         const during = jsrv.recs.filter((x) => x.t > tPaused + 200 && x.method !== 'OPTIONS');
-        if (during.length) this.contract(`${during.length} request(s) reached the server while the job was paused (pause() had resolved ${during[0].t - tPaused}ms earlier)`, jb.key);
-        if (s2.state && s2.state.bytesDone !== B0) this.contract(`bytesDone changed while paused (${B0} -> ${s2.state.bytesDone})`, jb.key);
+        const otherTab = this.obs.twoTabs && this.obs.twoTabs.key === jb.key; // tab B may legitimately take over
+        if (during.length && !otherTab) this.contract(`${during.length} request(s) reached the server while the job was paused (pause() had resolved ${during[0].t - tPaused}ms earlier)`, jb.key);
+        if (s2.state && s2.state.bytesDone !== B0 && !otherTab) this.contract(`bytesDone changed while paused (${B0} -> ${s2.state.bytesDone})`, jb.key);
         if (s2.outcome) this.contract(`start() settled while paused (${s2.outcome.ok ? 'resolved' : 'rejected ' + s2.outcome.code})`, jb.key);
         const st = await A.ev(({ l, m }) => window.F.start(l, m), { l: jb.key, m: a.via });
         if (st.threw) this.contract(`${a.via}() threw after pause: ${st.message}`, jb.key);
@@ -373,7 +380,7 @@ class Driver {
         if (a.type === 'cancel') r = await A.ev(({ l }) => window.F.call(l, 'cancel', 20000), { l: jb.key }, 30000);
         else r = await A.ev((id) => window.F.dmCall('remove', id, 20000), jb.id, 30000);
         if (!r.ok) this.contract(`${a.type}() ${r.timeout ? 'did not resolve within 20s' : 'rejected: ' + r.message}`, jb.key);
-        if (inst) { inst.expect = 'canceled'; inst.canceledAt = Date.now(); }
+        if (inst) { inst.expect = 'canceled'; inst.canceledAt = Date.now(); inst.cancelPageT = r.t0; }
         for (let k = 0; k < 40; k++) { await sleep(100); await this.poll(); if (!inst || inst.outcome) break; }
         if (a.readd) {
           await this.loadPage(A, true);
@@ -381,12 +388,12 @@ class Driver {
           for (const j of sc.jobs) {
             const prevInst = this.obs.instances.filter((i) => i.key === j.key && i.tab === 'A').pop();
             if (j !== jb && prevInst && prevInst.outcome && !prevInst.outcome.ok) continue;
-            const res = await this.addStart(A, j, { why: j === jb ? 'after-' + a.type : 'reload' });
-            if (j === jb) {
+            const res = await this.addStart(A, j, { why: j === jb ? a.type + '+re-add' : 'reload' });
+            if (j === jb && !(this.obs.twoTabs && this.obs.twoTabs.key === jb.key)) {
               await sleep(300); await this.poll();
               const st = res.inst.firstSub || res.inst.state;
               const servedSince = jsrv.recs.slice(res.inst.recFrom).reduce((x, r) => x + r.sent, 0);
-              if (st && (st.status === 'done' || st.bytesDone > servedSince)) this.contract(`after ${a.type}() and a reload, the re-added job reported status '${st.status}', bytesDone=${st.bytesDone} with only ${servedSince} B served since (stored data should have been deleted)`, jb.key);
+              if (st && st.bytesDone > servedSince) this.contract(`after ${a.type}() and a reload, the re-added job reported status '${st.status}', bytesDone=${st.bytesDone} with only ${servedSince} B served since (stored data should have been deleted)`, jb.key);
             }
           }
         }

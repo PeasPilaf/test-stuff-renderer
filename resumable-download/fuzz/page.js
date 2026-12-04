@@ -127,23 +127,24 @@
         Promise.resolve().then(() => e.job[method]()),
         new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('__timeout__')), timeoutMs || 20000); }),
       ]);
-      return { ok: true, ms: performance.now() - t0 };
+      return { ok: true, ms: performance.now() - t0, t0 };
     } catch (err) {
-      return { ok: false, timeout: err && err.message === '__timeout__', code: err && err.code, message: String(err && err.message), ms: performance.now() - t0 };
+      return { ok: false, timeout: err && err.message === '__timeout__', code: err && err.code, message: String(err && err.message), ms: performance.now() - t0, t0 };
     } finally { clearTimeout(timer); }
   };
 
   F.dmCall = async (method, arg, timeoutMs) => {
     let timer;
+    const t0 = performance.now();
     try {
       const r = await Promise.race([
         Promise.resolve().then(() => F.dm[method](arg)),
         new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('__timeout__')), timeoutMs || 20000); }),
       ]);
-      if (method === 'list') return { ok: true, value: Array.isArray(r) ? r.map(snap) : r };
-      return { ok: true };
+      if (method === 'list') return { ok: true, value: Array.isArray(r) ? r.map(snap) : r, t0 };
+      return { ok: true, t0 };
     } catch (err) {
-      return { ok: false, timeout: err && err.message === '__timeout__', code: err && err.code, message: String(err && err.message) };
+      return { ok: false, timeout: err && err.message === '__timeout__', code: err && err.code, message: String(err && err.message), t0 };
     } finally { clearTimeout(timer); }
   };
 

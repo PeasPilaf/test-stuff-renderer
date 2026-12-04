@@ -13,7 +13,7 @@ const zlib = require('zlib');
 const crypto = require('crypto');
 const playwright = require('playwright');
 
-const DIST = path.join(__dirname, '..', 'dist');
+const DIST = process.env.RD_DIST || path.join(__dirname, '..', 'dist'); // RD_DIST: test another build
 const SIZE = 8 * 1024 * 1024 + 12345;
 const body = crypto.createHash('sha256').update('seed').digest(); // expand deterministically
 const file = Buffer.alloc(SIZE);
@@ -39,6 +39,20 @@ const server = http.createServer(async (req, res) => {
     const gz = zlib.gzipSync(file);
     res.writeHead(200, { 'content-encoding': 'gzip', 'content-length': gz.length, etag: '"g"' });
     return res.end(gz);
+  }
+  if (u.pathname === '/cut') {
+    // A proxy that kills every response after 1 MiB.
+    res.setHeader('etag', '"f"');
+    const m = /bytes=(\d+)-(\d*)/.exec(req.headers.range || '');
+    const a = m ? +m[1] : 0;
+    const b = m && m[2] ? Math.min(+m[2], SIZE - 1) : SIZE - 1;
+    res.writeHead(m ? 206 : 200, { 'content-length': b - a + 1, ...(m ? { 'content-range': `bytes ${a}-${b}/${SIZE}` } : {}) });
+    const end = Math.min(b + 1, a + (1 << 20));
+    for (let p = a; p < end && !res.destroyed; p += 65536) {
+      res.write(file.subarray(p, Math.min(end, p + 65536)));
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    return end === b + 1 ? res.end() : res.destroy();
   }
   if (u.pathname === '/file') {
     res.setHeader('etag', '"f"');
@@ -102,6 +116,22 @@ async function engine(name, persistent, port) {
   check(
     'gzip response that ignores Range',
     await page.evaluate(`(${download})(${JSON.stringify({ sha, url: origin + '/gzip', id: 'gz', storage: 'auto', ns: 'gz' })})`),
+  );
+
+  // Four downloads at once through a cutting proxy. No integrity restarts allowed: data lost
+  // between memory and storage would show up as a SHA-256 mismatch instead of being hidden by a
+  // second download.
+  check(
+    'four parallel downloads verify the first time',
+    await page.evaluate(`(async () => {
+      const dm = L.createDownloadManager({ namespace: 'par', requestPersistence: false });
+      const out = await Promise.all([0, 1, 2, 3].map(async (i) => {
+        const job = dm.add({ url: '${origin}/cut?' + i, sha256: '${sha}', options: { maxIntegrityRestarts: 0, maxRetries: 100, backoffInitial: 20 } });
+        try { await job.start(); return 'ok'; } catch (e) { return e.code + ': ' + e.message; }
+      }));
+      for (const i of [0, 1, 2, 3]) await dm.remove('${origin}/cut?' + i).catch(() => {});
+      return out.find((x) => x !== 'ok') || 'ok';
+    })()`),
   );
 
   // Pause, reload the page, resume: stored bytes are not fetched again.

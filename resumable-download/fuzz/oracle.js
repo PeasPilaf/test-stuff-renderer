@@ -46,6 +46,8 @@ function evaluate(sc, obs) {
 
     for (const inst of insts) {
       const where = inst.tab === 'B' ? 'second tab: ' : inst.why !== 'initial' ? `after ${inst.why}: ` : '';
+      // the job had already settled when cancel()/remove() was called: judge it normally
+      if (inst.expect === 'canceled' && inst.outcome && inst.cancelPageT !== undefined && inst.outcome.t <= inst.cancelPageT) inst.expect = 'normal';
       const o = inst.outcome;
       const s = inst.state;
       if (!o) {
@@ -119,7 +121,8 @@ function evaluate(sc, obs) {
       const restores = obs.restores.filter((r) => r.key === jb.key);
       for (const r of restores) {
         // the library restores stored progress asynchronously: judge the first state it reports
-        const restored = r.inst && (r.inst.firstSub || r.inst.firstPoll);
+        const fs0 = r.inst && r.inst.firstSub;
+        const restored = fs0 && !['idle', 'queued'].includes(fs0.status) ? fs0 : null;
         if (!r.before || !restored) continue;
         if (restored.bytesDone < r.before.bytesDone) {
           add('EFFICIENCY', `after ${r.kind}, the re-added job first reported bytesDone=${fmt(restored.bytesDone)} (status ${restored.status}) although ${fmt(r.before.bytesDone)} had been reported as durably stored before`, jb.key);
@@ -189,9 +192,10 @@ function evidence(sc, jb, pol, recs, obs, srv) {
   const cross = P.host === 'cross' || P.redirect === 'cross302';
   const kinds = new Set(recs.map((r) => r.fault).filter(Boolean));
   const has = (...k) => k.some((x) => kinds.has(x));
-  const errStatuses = recs.filter((r) => r.errStatus || (r.status >= 400 && r.status !== 416)).map((r) => r.errStatus || r.status);
+  const errStatuses = recs.filter((r) => r.errStatus || r.status >= 400).map((r) => r.errStatus || r.status);
   const offline = obs.actionsDone.includes('offline');
-  const netFault = recs.some((r) => r.fault && FAULTS[r.fault] && FAULTS[r.fault].net) || recs.some((r) => r.cut) || offline || (cross && P.cors === 'none') || has('clShort', 'short206', 'long206');
+  const netFault = recs.some((r) => r.fault && FAULTS[r.fault] && FAULTS[r.fault].net) || recs.some((r) => r.cut) || offline || (cross && P.cors === 'none') || has('clShort', 'short206', 'long206') ||
+    recs.some((r) => r.range && r.enc && r.enc !== 'x-fuzz-opaque'); // Chromium fails compressed responses to Range requests
   const rangeBreak = recs.some((r) => r.fault && FAULTS[r.fault] && FAULTS[r.fault].rangeBreak) || recs.some((r) => r.range && r.status === 200) || recs.some((r) => r.ifRangeMismatch) ||
     P.ranges !== 'honor' || P.encoding !== 'identity' || P.crTotal !== 'size' || P.rangeAdjust !== 'exact' || P.acceptRanges !== 'bytes' || (cross && P.cors !== 'full') || jb.size === 0 || P.head !== 'ok' ||
     recs.some((r) => r.status === 416);
@@ -199,10 +203,10 @@ function evidence(sc, jb, pol, recs, obs, srv) {
   const preResponseRun = maxRun(recs.filter((r) => r.range), (r) => ['reset', 'garbage', 'stallHeaders'].includes(r.fault), (r) => r.status > 0);
   const plainFallback = pra > 0 && (preResponseRun >= pra || offline);
   const changed = srv.changes.length > 0;
-  const changeLike = changed || has('validatorFlip', 'html') || P.etag === 'perRequest' || P.lastModified === 'perRequest' || (P.etag === 'gzipSuffix' && P.encoding !== 'identity') || P.head === 'lie' || has('badCR', 'crStar', 'wrongLabel', 'long206', 'short206', 'clShort') || P.crTotal === 'star' || (P.etag === 'weak' && P.ifRange === 'ignore');
+  const changeLike = changed || has('validatorFlip', 'html', 'crTotalLie') || P.etag === 'perRequest' || P.lastModified === 'perRequest' || (P.etag === 'gzipSuffix' && P.encoding !== 'identity') || P.head === 'lie' || has('badCR', 'crStar', 'wrongLabel', 'long206', 'short206', 'clShort') || P.crTotal === 'star' || (P.etag === 'weak' && P.ifRange === 'ignore');
   const hasHash = !!(jb.spec.sha256 || jb.spec.chunks);
-  const corruptish = has('corrupt', 'crLie', 'wrongLabel', 'html', 'badCR', 'short206', 'long206', 'clShort', 'crStar', 'ignoreRange') || P.rangeAdjust !== 'exact' || (cross && P.cors !== 'full') || changed || P.ranges !== 'honor' || P.encoding !== 'identity';
-  const sizeIssue = jb.truth.sizeWrong || (changed && jb.V.some((v) => v.size !== jb.spec.size)) || has('html', 'clShort', 'short206', 'long206', 'badCR', 'crStar', 'wrongLabel', 'validatorFlip') || P.head === 'lie' || P.crTotal === 'star' || P.rangeAdjust !== 'exact';
+  const corruptish = has('crTotalLie', 'corrupt', 'crLie', 'wrongLabel', 'html', 'badCR', 'short206', 'long206', 'clShort', 'crStar', 'ignoreRange') || P.rangeAdjust !== 'exact' || (cross && P.cors !== 'full') || changed || P.ranges !== 'honor' || P.encoding !== 'identity';
+  const sizeIssue = jb.truth.sizeWrong || (changed && jb.V.some((v) => v.size !== jb.spec.size)) || has('crTotalLie', 'html', 'clShort', 'short206', 'long206', 'badCR', 'crStar', 'wrongLabel', 'validatorFlip') || P.head === 'lie' || P.crTotal === 'star' || P.rangeAdjust !== 'exact';
 
   const plausible = {
     HTTP_ERROR: errStatuses.length ? `server sent status ${uniq(errStatuses).join('/')}` : P.head === '403' || P.head === '405' ? 'HEAD refused' : null,

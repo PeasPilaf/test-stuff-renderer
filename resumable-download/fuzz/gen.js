@@ -32,6 +32,7 @@ const FAULTS = {
   short206:     { cls: 'whole', range: true, rangeBreak: true, framing: true },
   long206:      { cls: 'whole', range: true, rangeBreak: true, framing: true },
   clShort:      { cls: 'whole', range: true, rangeBreak: true, framing: true },
+  crTotalLie:   { cls: 'hostile', range: true, rangeBreak: true, framing: true, changeLike: true },
   validatorFlip:{ cls: 'hostile', changeLike: true },
   wrongLabel:   { cls: 'hostile', range: true, needsHash: true, rangeBreak: true, framing: true, corrupt: true },
   crLie:        { cls: 'hostile', range: true, needsHash: true, corrupt: true },
@@ -123,6 +124,7 @@ function generate(seed, over = {}) {
   P.encoding = r.weighted([[70, 'identity'], [10, 'gzipNeg'], [5, 'brNeg'], [8, 'gzipAlways'], [7, 'opaque']]);
   P.crTotal = r.weighted([[92, 'size'], [8, 'star']]);
   P.rangeAdjust = r.weighted([[86, 'exact'], [7, 'expand'], [7, 'shrink']]);
+  P.shrinkCap = r.pick([128 * KiB, 256 * KiB, 1 * MiB]); // 'shrink': server caps each range response
   P.ifRange = r.weighted([[80, 'honor'], [20, 'ignore']]);
   P.emptyRange = r.pick(['416', '200']);
   P.redirect = r.weighted([[75, 'none'], [8, '302'], [5, '307'], [4, '301'], [8, 'cross302']]);
@@ -334,11 +336,15 @@ function applyInject(sc, inject) {
       jb.faults = [{ kind: 'corrupt', p: 0.5 }];
       delete jb.spec.sha256; delete jb.spec.chunks; jb.truth.shaWrong = jb.truth.chunksWrong = false;
       if (jb.size < 4096) jb.size = jb.versions[0].size = 3 * MiB + 5;
+      if (jb.spec.size !== undefined) jb.spec.size = jb.size;
+      jb.truth.sizeWrong = false;
       jb.change = null; jb.versions = jb.versions.slice(0, 1);
     } else if (inject === 'crLie') {
       jb.faults = [{ kind: 'crLie', p: 0.5 }];
       delete jb.spec.sha256; delete jb.spec.chunks;
       if (jb.size < 4096) jb.size = jb.versions[0].size = 3 * MiB + 5;
+      if (jb.spec.size !== undefined) jb.spec.size = jb.size;
+      jb.truth.sizeWrong = jb.truth.shaWrong = jb.truth.chunksWrong = false;
       jb.change = null; jb.versions = jb.versions.slice(0, 1);
       sc.personality.ranges = 'honor'; sc.options.chunkSize = 256 * KiB;
     }

@@ -187,17 +187,23 @@ export class IdbStore implements DataStore {
         const st = t.objectStore('parts');
         for (const s of full) st.put({ fileKey: this.fileKey, offset: s.start, blob: asBlob ? new Blob(s.parts as BlobPart[]) : concat(s.parts, s.len) } satisfies Part);
       });
-    const p = this.flushing.then(async () => {
+    const write = async () => {
       if (IdbStore.blobs === false) return put(false);
       try {
         await put(true);
         IdbStore.blobs = true;
       } catch (e) {
-        // WebKit private sessions refuse Blobs in IndexedDB but take ArrayBuffers.
-        if (IdbStore.blobs !== null || isQuotaError(e)) throw e;
+        // WebKit private sessions refuse Blobs in IndexedDB but take ArrayBuffers. Another store
+        // may have found that out meanwhile (blobs already false), so retry here too.
+        if (IdbStore.blobs === true || isQuotaError(e)) throw e;
         await put(false);
         IdbStore.blobs = false;
       }
+    };
+    const p = this.flushing.then(write).catch((e) => {
+      // Keep the bytes so a later flush can store them: the caller has not recorded them yet.
+      this.segs.push(...full);
+      throw e;
     });
     this.flushing = p.catch(() => {});
     return p;
